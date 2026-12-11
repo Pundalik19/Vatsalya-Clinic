@@ -1,0 +1,222 @@
+import { router } from 'expo-router';
+import { CalendarDays, ClipboardPlus, History, LayoutDashboard, LogOut, ReceiptText, Settings2, Stethoscope, UsersRound, WalletCards } from 'lucide-react-native';
+import { useState, type PropsWithChildren } from 'react';
+import { Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { useAuth } from '@/auth/AuthProvider';
+import { AppButton, Notice } from '@/components/ui';
+import { theme } from '@/constants/theme';
+import { isBackendConfigured } from '@/lib/api';
+
+const navigation = [
+  { label: 'Overview', path: '/admin/workspace', icon: LayoutDashboard },
+  { label: 'Appointments', path: '/admin/modules/appointments', icon: CalendarDays },
+  { label: 'Patients', path: '/admin/modules/patients', icon: UsersRound },
+  { label: 'Visits', path: '/admin/modules/visits', icon: ClipboardPlus },
+  { label: 'Revenue', path: '/admin/modules/revenue', icon: WalletCards },
+  { label: 'Expenses', path: '/admin/modules/expenses', icon: ReceiptText },
+  { label: 'Seminars', path: '/admin/modules/seminars', icon: CalendarDays },
+  { label: 'Settings', path: '/admin/settings', icon: Settings2 },
+  { label: 'Staff & domains', path: '/admin/team', icon: UsersRound },
+  { label: 'Activity log', path: '/admin/audit', icon: History },
+] as const;
+
+export function StaffArea({
+  children,
+  active,
+  title,
+  requiresTenant = true,
+}: PropsWithChildren<{ active: string; title: string; requiresTenant?: boolean }>) {
+  const { width } = useWindowDimensions();
+  const compact = width < 850;
+  const { session, profile, memberships, activeTenant, loading, selectTenant, signOut: authSignOut } = useAuth();
+  const [signingOut, setSigningOut] = useState(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
+
+  const signOut = async () => {
+    setSigningOut(true);
+    setSignOutError(null);
+    try {
+      await authSignOut();
+      router.replace('/');
+    } catch (error) {
+      setSignOutError(`Could not sign out: ${error instanceof Error ? error.message : 'unknown server error'}`);
+    } finally {
+      setSigningOut(false);
+    }
+  };
+
+  if (!isBackendConfigured) {
+    return (
+      <View style={styles.center}>
+        <Notice>Connect the Vatsalya API and its dedicated MySQL database before staff sign in.</Notice>
+        <AppButton onPress={() => router.push('/login')}>Sign in</AppButton>
+      </View>
+    );
+  }
+  if (loading) {
+    return <View style={styles.center}><Text style={styles.loadingText}>Opening your secure workspace…</Text></View>;
+  }
+  if (!session) {
+    return (
+      <View style={styles.center}>
+        <Text style={styles.guardTitle}>Sign in to continue</Text>
+        <Text style={styles.guardCopy}>The doctor workspace is available only to authorised accounts.</Text>
+        <AppButton onPress={() => router.push('/login')}>Go to secure sign-in</AppButton>
+      </View>
+    );
+  }
+  if (requiresTenant && memberships.length === 0) {
+    return (
+      <View style={styles.center}>
+        <Text style={styles.guardTitle}>Set up your clinic workspace</Text>
+        <Text style={styles.guardCopy}>Create the Vatsalya clinic workspace or ask a clinic administrator to add your account.</Text>
+        <AppButton onPress={() => router.replace('/admin/setup')}>Set up a clinic</AppButton>
+      </View>
+    );
+  }
+  if (requiresTenant && !activeTenant) {
+    return (
+      <View style={styles.center}>
+        <Text style={styles.guardTitle}>Choose a clinic</Text>
+        <Text style={styles.guardCopy}>Your account has access to more than one clinic workspace.</Text>
+        {memberships.map((tenant) => (
+          <AppButton key={tenant.id} variant="outline" onPress={() => void selectTenant(tenant.id)}>
+            {tenant.name} · {tenant.role}
+          </AppButton>
+        ))}
+      </View>
+    );
+  }
+  const visibleNavigation = navigation.filter((item) => item.label !== 'Settings'
+    || activeTenant?.role === 'owner'
+    || activeTenant?.role === 'admin');
+
+  return (
+    <View style={styles.workspace}>
+      <View style={[styles.topbar, compact && styles.topbarCompact]}>
+        <Pressable onPress={() => router.replace('/')} style={styles.brand}>
+          <View style={styles.brandMark}><Stethoscope size={22} color={theme.color.green} /></View>
+          <View>
+            <Text style={styles.brandName}>{activeTenant?.name ?? 'Vatsalya Clinic'}</Text>
+            <Text style={styles.brandCaption}>MOTHER & CHILD CARE</Text>
+          </View>
+        </Pressable>
+        <View style={styles.topRight}>
+          {!compact ? (
+            <View>
+              <Text style={styles.welcome}>Good day{profile?.full_name ? `, ${profile.full_name}` : ''}</Text>
+              <Text style={styles.role}>{activeTenant?.role.toUpperCase() ?? profile?.role.toUpperCase()} ACCESS</Text>
+            </View>
+          ) : null}
+          <Pressable onPress={() => void signOut()} disabled={signingOut} style={styles.signOut}>
+            <LogOut size={15} color={theme.color.ink} />
+            {!compact ? <Text style={styles.signOutText}>{signingOut ? 'Signing out…' : 'Sign out'}</Text> : null}
+          </Pressable>
+        </View>
+      </View>
+      {signOutError ? <View style={styles.signOutNotice}><Notice tone="error">{signOutError}</Notice></View> : null}
+      <View style={[styles.body, compact && styles.bodyCompact]}>
+        {!compact ? (
+          <View style={styles.sidebar}>
+            <ScrollView style={styles.sidebarScroll} showsVerticalScrollIndicator>
+              {visibleNavigation.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <Pressable
+                    accessibilityRole="button"
+                    key={item.label}
+                    onPress={() => router.push(item.path as never)}
+                    style={[styles.sideLink, active === item.label && styles.sideLinkActive]}
+                  >
+                    <Icon size={19} color={active === item.label ? theme.color.white : theme.color.muted} />
+                    <Text style={[styles.sideText, active === item.label && styles.sideTextActive]}>{item.label}</Text>
+                  </Pressable>
+                );
+              })}
+              <View style={styles.sidebarNote}>
+                <Text style={styles.sidebarNoteTitle}>{activeTenant?.name ?? 'Clinic workspace setup'}</Text>
+                <Text style={styles.sidebarNoteText}>Vatsalya clinic data stays within this workspace.</Text>
+              </View>
+            </ScrollView>
+          </View>
+        ) : null}
+        <ScrollView
+          style={styles.mainScroll}
+          contentContainerStyle={[styles.content, compact && styles.contentCompact]}
+          showsVerticalScrollIndicator
+          keyboardShouldPersistTaps="handled"
+        >
+          <View style={styles.pageHeading}>
+            <Text style={styles.pageEyebrow}>VATSALYA CLINIC · SECURE STAFF PORTAL</Text>
+            <Text style={styles.pageTitle}>{title}</Text>
+          </View>
+          {children}
+        </ScrollView>
+      </View>
+      {compact ? (
+        <View style={styles.mobileNavContainer}>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.mobileNav}>
+            {visibleNavigation.map((item) => {
+              const Icon = item.icon;
+              return (
+                <Pressable
+                  accessibilityRole="button"
+                  key={item.label}
+                  onPress={() => router.push(item.path as never)}
+                  style={[styles.mobileNavItem, active === item.label && styles.mobileNavItemActive]}
+                >
+                  <Icon size={16} color={active === item.label ? theme.color.white : theme.color.ink} />
+                  <Text style={[styles.mobileNavText, active === item.label && styles.mobileNavTextActive]}>{item.label}</Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  workspace: { flex: 1, minHeight: '100%', backgroundColor: theme.color.adminBackground },
+  center: { flex: 1, minHeight: 450, maxWidth: 450, alignSelf: 'center', justifyContent: 'center', alignItems: 'center', padding: 28, gap: 15 },
+  loadingText: { color: theme.color.muted, fontSize: 13 },
+  guardTitle: { color: theme.color.ink, fontSize: 24, fontWeight: '700', textAlign: 'center' },
+  guardCopy: { color: theme.color.muted, fontSize: 13, lineHeight: 20, textAlign: 'center', marginBottom: 8 },
+  topbar: { height: 75, backgroundColor: theme.color.white, borderBottomWidth: 1, borderColor: theme.color.line, paddingHorizontal: 26, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  topbarCompact: { height: 64, paddingHorizontal: 17 },
+  brand: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  brandMark: { width: 37, height: 37, alignItems: 'center', justifyContent: 'center' },
+  brandLogo: { width: 37, height: 37 },
+  brandName: { color: theme.color.ink, fontSize: 15, fontWeight: '800' },
+  brandCaption: { color: theme.color.muted, fontSize: 11, fontWeight: '800', letterSpacing: 1.15, marginTop: 2 },
+  topRight: { flexDirection: 'row', alignItems: 'center', gap: 20 },
+  welcome: { color: theme.color.ink, fontSize: 15, fontWeight: '700', textAlign: 'right' },
+  role: { color: theme.color.muted, fontSize: 12, letterSpacing: 1, textAlign: 'right', marginTop: 3 },
+  signOut: { minHeight: 42, flexDirection: 'row', alignItems: 'center', gap: 7, borderWidth: 1, borderColor: theme.color.line, borderRadius: 12, paddingHorizontal: 12 },
+  signOutText: { color: theme.color.ink, fontSize: 14, fontWeight: '700' },
+  signOutNotice: { paddingHorizontal: 20, paddingTop: 12 },
+  body: { flex: 1, minHeight: 0, width: '100%', maxWidth: 1440, alignSelf: 'center', flexDirection: 'row' },
+  bodyCompact: { paddingBottom: 0 },
+  sidebar: { width: 218, minHeight: 0, paddingHorizontal: 16, paddingTop: 25, borderRightWidth: 1, borderColor: theme.color.line, backgroundColor: theme.color.adminBackground },
+  sidebarScroll: { flex: 1, minHeight: 0 },
+  sideLink: { flexDirection: 'row', alignItems: 'center', gap: 11, paddingVertical: 14, paddingHorizontal: 13, borderRadius: 12, marginBottom: 5 },
+  sideLinkActive: { backgroundColor: theme.color.ink },
+  sideText: { color: theme.color.inkSoft, fontSize: 14, fontWeight: '600' },
+  sideTextActive: { color: theme.color.white },
+  sidebarNote: { backgroundColor: theme.color.mint, padding: 14, borderRadius: 14, marginTop: 24 },
+  sidebarNoteTitle: { color: theme.color.ink, fontSize: 14, fontWeight: '800' },
+  sidebarNoteText: { color: theme.color.muted, fontSize: 13, lineHeight: 19, marginTop: 5 },
+  mainScroll: { flex: 1, minWidth: 0, minHeight: 0, backgroundColor: theme.color.adminBackground },
+  content: { flexGrow: 1, minWidth: 0, padding: 28, paddingBottom: 45, maxWidth: 1200, width: '100%', alignSelf: 'center' },
+  contentCompact: { paddingHorizontal: 16, paddingTop: 22, paddingBottom: 150 },
+  pageHeading: { marginBottom: 23, gap: 5 },
+  pageEyebrow: { color: theme.color.green, fontSize: 11, fontWeight: '800', letterSpacing: 1.4 },
+  pageTitle: { color: theme.color.ink, fontSize: 28, fontWeight: '600', letterSpacing: -0.5 },
+  mobileNavContainer: { height: 76, backgroundColor: theme.color.white, borderTopWidth: 1, borderColor: theme.color.line, justifyContent: 'center', zIndex: 10 },
+  mobileNav: { paddingHorizontal: 8, paddingVertical: 7, gap: 5 },
+  mobileNavItem: { minWidth: 70, alignItems: 'center', justifyContent: 'center', gap: 3, paddingHorizontal: 8, paddingVertical: 5, borderRadius: 11 },
+  mobileNavItemActive: { backgroundColor: theme.color.ink },
+  mobileNavText: { color: theme.color.ink, fontSize: 12, fontWeight: '700' },
+  mobileNavTextActive: { color: theme.color.white },
+});

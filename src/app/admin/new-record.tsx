@@ -1,0 +1,559 @@
+import * as ImagePicker from 'expo-image-picker';
+import { router, useLocalSearchParams } from 'expo-router';
+import { Camera, Check, ChevronDown, FilePlus2, QrCode, Search } from 'lucide-react-native';
+import { useEffect, useState } from 'react';
+import { Alert, Image, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { useAuth } from '@/auth/AuthProvider';
+import { StaffArea } from '@/components/StaffArea';
+import { AppButton, Card, Field, Notice } from '@/components/ui';
+import { DateTimeField } from '@/components/DateTimeField';
+import { caseCategories, type CaseCategory } from '@/constants/case-categories';
+import { clinics } from '@/constants/clinics';
+import { theme } from '@/constants/theme';
+import { goaDateInput, goaDateIso, goaNoonIso } from '@/lib/dates';
+import { apiGet, apiPost, apiUpload, isBackendConfigured } from '@/lib/api';
+
+type PatientLookup = { id: string; patient_code: string; full_name: string; phone?: string | null };
+type CaseType = { id: string; category: CaseCategory; name: string };
+type RecordResult = { patient_id: string; patient_code: string; record_id: string; bill_created: boolean };
+
+function isRecordResult(value: unknown): value is RecordResult {
+  if (!value || typeof value !== 'object') return false;
+  const result = value as Record<string, unknown>;
+  return typeof result.patient_id === 'string'
+    && typeof result.patient_code === 'string'
+    && typeof result.record_id === 'string'
+    && typeof result.bill_created === 'boolean';
+}
+
+export default function NewRecordScreen() {
+  const { width } = useWindowDimensions();
+  const compact = width < 650;
+  const { profile } = useAuth();
+  const { patient_id: patientIdParam } = useLocalSearchParams<{ patient_id?: string }>();
+  const [patientCode, setPatientCode] = useState('');
+  const [patient, setPatient] = useState<PatientLookup | null>(null);
+  const [patientMatches, setPatientMatches] = useState<PatientLookup[]>([]);
+  const [name, setName] = useState('');
+  const [phone, setPhone] = useState('');
+  const [email, setEmail] = useState('');
+  const [dateOfBirth, setDateOfBirth] = useState('');
+  const [relationship, setRelationship] = useState('');
+  const [isRelative, setIsRelative] = useState(false);
+  const [height, setHeight] = useState('');
+  const [weight, setWeight] = useState('');
+  const [clinicSlug, setClinicSlug] = useState(clinics[0].id);
+  const [visitDate, setVisitDate] = useState(goaDateInput());
+  const [caseCategory, setCaseCategory] = useState<CaseCategory>('consultation');
+  const [caseCategoryOpen, setCaseCategoryOpen] = useState(false);
+  const [caseTypes, setCaseTypes] = useState<CaseType[]>([]);
+  const [caseTypeId, setCaseTypeId] = useState('');
+  const [complaint, setComplaint] = useState('');
+  const [history, setHistory] = useState('');
+  const [diagnosis, setDiagnosis] = useState('');
+  const [plan, setPlan] = useState('');
+  const [fee, setFee] = useState('');
+  const [paymentStatus, setPaymentStatus] = useState<'pending' | 'paid'>('pending');
+  const [paymentMode, setPaymentMode] = useState<'cash' | 'online'>('cash');
+  const [paymentDate, setPaymentDate] = useState(goaDateInput());
+  const [attachment, setAttachment] = useState<ImagePicker.ImagePickerAsset | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [success, setSuccess] = useState<string | null>(null);
+  const [savedPatientId, setSavedPatientId] = useState<string | null>(null);
+  const [savedRecordId, setSavedRecordId] = useState<string | null>(null);
+  const availableCaseTypes = caseTypes.filter((item) => item.category === caseCategory);
+  const selectedCaseType = availableCaseTypes.find((item) => String(item.id) === caseTypeId);
+
+  const showSaveError = (message: string) => {
+    setError(message);
+    Alert.alert('Could not save visit', message);
+  };
+
+  useEffect(() => {
+    if (!patientIdParam) return;
+    let active = true;
+    const timer = setTimeout(() => {
+      void apiGet<{ patient: PatientLookup }>('patients', { id: patientIdParam })
+        .then(({ patient: found }) => {
+          if (!active) return;
+          setPatient(found);
+          setName(found.full_name);
+          setPhone(found.phone ?? '');
+          setPatientCode(found.patient_code);
+          setSuccess(`Patient linked: ${found.patient_code} · ${found.full_name}`);
+        })
+        .catch((loadError: unknown) => {
+          if (active) setError(loadError instanceof Error ? loadError.message : 'Could not load this patient.');
+        });
+    }, 0);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [patientIdParam]);
+
+  useEffect(() => {
+    let active = true;
+    const timer = setTimeout(() => {
+      void apiGet<{ case_types: CaseType[] }>('case-types')
+        .then(({ case_types: rows }) => {
+          if (!active) return;
+          setCaseTypes(rows);
+          setCaseTypeId(String(rows.find((item) => item.category === 'consultation')?.id ?? ''));
+        })
+        .catch((loadError: unknown) => {
+          if (active) setError(loadError instanceof Error ? loadError.message : 'Could not load visit categories.');
+        });
+    }, 0);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, []);
+
+  const choosePatient = (found: PatientLookup) => {
+    setPatient(found);
+    setPatientMatches([]);
+    setName(found.full_name);
+    setPhone(found.phone ?? '');
+    setPatientCode(found.patient_code);
+    setSuccess(`Patient linked: ${found.patient_code} · ${found.full_name}`);
+    setError(null);
+  };
+
+  const findPatient = async () => {
+    const query = patientCode.trim();
+    if (!query) {
+      setError('Enter a patient ID, name or mobile number to search.');
+      return;
+    }
+    setPatient(null);
+    setPatientMatches([]);
+    setError(null);
+    try {
+      const { patients: rows } = await apiGet<{ patients: PatientLookup[] }>('patients', { q: query });
+      if (rows.length === 0) {
+        setPatientMatches([]);
+        setError('No patient matched that ID, name or mobile number.');
+      } else if (rows.length === 1) {
+        choosePatient(rows[0]);
+      } else {
+        setPatient(null);
+        setPatientMatches(rows);
+      }
+    } catch (queryError) {
+      setPatient(null);
+      setPatientMatches([]);
+      setError(queryError instanceof Error ? queryError.message : 'Could not find this patient.');
+    }
+  };
+
+  const chooseAttachment = async () => {
+    const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!permission.granted) {
+      setError('Photo library access was not granted. Enable it in device settings to attach a report.');
+      return;
+    }
+    const result = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ['images'],
+      allowsEditing: false,
+      quality: 0.9,
+      exif: false,
+    });
+    if (result.canceled) return;
+    const selected = result.assets[0];
+    if (selected.fileSize && selected.fileSize > 10 * 1024 * 1024) {
+      setError('Choose an image smaller than 10 MB.');
+      return;
+    }
+    setAttachment(selected);
+    setError(null);
+  };
+
+  const saveRecord = async () => {
+    if (!isBackendConfigured || (profile?.role !== 'doctor' && profile?.role !== 'admin')) {
+      showSaveError('Only an authorised doctor account can create a clinical record.');
+      return;
+    }
+    if (!patient && (!name.trim() || (phone.trim() && phone.trim().replace(/\D/g, '').length < 8))) {
+      showSaveError('Enter a patient name and a valid mobile number if available, or find an existing patient by ID.');
+      return;
+    }
+    const birthDate = dateOfBirth.trim() ? goaDateIso(dateOfBirth) : null;
+    if (dateOfBirth.trim() && !birthDate) {
+      showSaveError('Enter a valid date of birth in DD/MM/YYYY format.');
+      return;
+    }
+    const visitedAt = goaNoonIso(visitDate);
+    if (!visitedAt) {
+      showSaveError('Enter a valid visit date in DD/MM/YYYY format.');
+      return;
+    }
+    if (!caseTypeId || !selectedCaseType) {
+      showSaveError('Choose a visit category and case type.');
+      return;
+    }
+    const amount = paymentStatus === 'paid' ? Number(fee) : null;
+    if (paymentStatus === 'paid' && (!fee.trim() || !Number.isFinite(amount) || amount === null || amount <= 0)) {
+      showSaveError('Enter the amount received for a paid visit.');
+      return;
+    }
+    const paidAt = paymentStatus === 'paid' ? goaNoonIso(paymentDate) : null;
+    if (paymentStatus === 'paid' && !paidAt) {
+      showSaveError('Enter a valid payment date in DD/MM/YYYY format.');
+      return;
+    }
+
+    setBusy(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      const data = await apiPost<RecordResult>('records', {
+        patient_id: patient?.id ?? null,
+        patient_name: name.trim(),
+        patient_phone: phone.trim(),
+        patient_email: email.trim() || null,
+        date_of_birth: birthDate,
+        is_relative: !patient && isRelative,
+        relationship: isRelative ? relationship.trim() : 'self',
+        height_cm: height.trim() || null,
+        weight_kg: weight.trim() || null,
+        clinic_slug: clinicSlug,
+        visited_at: visitedAt,
+        case_category: caseCategory,
+        case_type_id: Number(caseTypeId),
+        chief_complaint: complaint.trim(),
+        history: history.trim(),
+        diagnosis: diagnosis.trim(),
+        treatment_plan: plan.trim(),
+        clinical_notes: '',
+        fee_amount: amount,
+        discount_amount: 0,
+        amount_paid: amount,
+        fee_description: selectedCaseType.name,
+        payment_status: paymentStatus,
+        payment_mode: paymentStatus === 'paid' ? paymentMode : null,
+        payment_date: paidAt,
+      });
+      if (!isRecordResult(data)) throw new Error('The patient record was saved, but its generated identifiers could not be read.');
+
+      setSavedPatientId(data.patient_id);
+      setSavedRecordId(data.record_id);
+      setPatient({ id: data.patient_id, patient_code: data.patient_code, full_name: name.trim() });
+      let attachmentWarning: string | null = null;
+      if (attachment) {
+        try {
+          await apiUpload('record-attachment', { id: data.record_id }, attachment);
+        } catch (attachmentError) {
+          const detail = attachmentError instanceof Error ? attachmentError.message : 'an unexpected error occurred';
+          attachmentWarning = `Record saved (${data.patient_code}), but image attachment could not be completed: ${detail}`;
+        }
+      }
+
+      let billMessage = '';
+      if (data.bill_created) {
+        try {
+          const { invoice } = await apiGet<{ invoice: { invoice_number: string; amount: number; amount_paid: number; balance_amount: number; payment_status: string } }>(
+            'invoice',
+            { id: data.record_id },
+          );
+          billMessage = ` Bill ${invoice.invoice_number} · total ₹${Number(invoice.amount).toLocaleString('en-IN')} · received ₹${Number(invoice.amount_paid).toLocaleString('en-IN')} · balance ₹${Number(invoice.balance_amount).toLocaleString('en-IN')}.`;
+        } catch (invoiceError) {
+          billMessage = ` The record is saved, but the bill could not be loaded: ${invoiceError instanceof Error ? invoiceError.message : 'server error'}`;
+        }
+      }
+
+      const savedMessage = `Record saved · Patient ID ${data.patient_code}.${billMessage}`;
+      setSuccess(savedMessage);
+      if (attachmentWarning) setError(attachmentWarning);
+      Alert.alert(
+        attachmentWarning ? 'Visit saved with a warning' : 'Visit saved',
+        attachmentWarning ? `${savedMessage}\n${attachmentWarning}` : savedMessage,
+      );
+      setPatientCode('');
+      setPatient(null);
+      setName('');
+      setPhone('');
+      setEmail('');
+      setDateOfBirth('');
+      setRelationship('');
+      setIsRelative(false);
+      setHeight('');
+      setWeight('');
+      setComplaint('');
+      setHistory('');
+      setDiagnosis('');
+      setPlan('');
+      setFee('');
+      setPaymentDate(goaDateInput());
+      setPaymentStatus('pending');
+      setAttachment(null);
+    } catch (saveError) {
+      const message = saveError instanceof Error ? saveError.message : 'Could not save this patient record.';
+      showSaveError(message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <StaffArea active="New record" title="Add a patient record">
+      <View style={styles.content}>
+        {error ? <Notice tone="error">{error}</Notice> : null}
+        {success ? <Notice tone="success">{success}</Notice> : null}
+        {savedPatientId ? (
+          <Card style={styles.savedCard}>
+            <View style={styles.savedIcon}><Check size={18} color={theme.color.green} /></View>
+            <View style={styles.savedCopy}>
+              <Text style={styles.savedTitle}>Patient history is ready</Text>
+              <Text style={styles.savedText}>The patient ID is saved for future visits at any clinic.</Text>
+            </View>
+            <View style={styles.savedActions}>
+              {savedRecordId ? (
+                <AppButton compact variant="outline" onPress={() => router.push({ pathname: '/admin/bill/[recordId]', params: { recordId: savedRecordId } })}>
+                  Open bill
+                </AppButton>
+              ) : null}
+              <AppButton compact variant="outline" onPress={() => router.push({ pathname: '/admin/patient/[id]', params: { id: savedPatientId } })}>
+                Open history
+              </AppButton>
+            </View>
+          </Card>
+        ) : null}
+
+        <Card style={styles.card}>
+          <View style={styles.cardHeading}>
+            <View style={styles.sectionIcon}><Search size={16} color={theme.color.green} /></View>
+            <View><Text style={styles.sectionTitle}>Find an existing patient</Text><Text style={styles.sectionHint}>Search with the patient ID, full name or mobile number.</Text></View>
+          </View>
+          <View style={styles.lookupRow}>
+            <View style={styles.lookupField}><Field label="Patient ID, name or mobile" value={patientCode} onChangeText={setPatientCode} placeholder="Search patient records" autoCapitalize="none" /></View>
+            <AppButton compact onPress={() => void findPatient()}>Find patient</AppButton>
+          </View>
+          {patientMatches.map((match) => (
+            <Pressable key={match.id} onPress={() => choosePatient(match)} style={styles.patientMatch}>
+              <Text style={styles.linkedPatient}>{match.full_name} · {match.patient_code}</Text>
+              <Text style={styles.patientMatchPhone}>{match.phone ?? 'No mobile number'}</Text>
+            </Pressable>
+          ))}
+          {patient ? <Text style={styles.linkedPatient}>Linked · {patient.patient_code} · {patient.full_name}</Text> : null}
+        </Card>
+
+        <Card style={styles.card}>
+          <View style={styles.cardHeading}>
+            <View style={[styles.sectionIcon, styles.sectionIconCoral]}><FilePlus2 size={16} color={theme.color.coral} /></View>
+            <View><Text style={styles.sectionTitle}>{patient ? 'Patient details' : 'New patient details'}</Text><Text style={styles.sectionHint}>A unique patient ID is generated automatically for new patients.</Text></View>
+          </View>
+          <Field label="Full name" value={name} onChangeText={setName} placeholder="Patient’s full name" editable={!patient} />
+          {!patient ? (
+            <>
+              <Field label="Mobile number (optional)" value={phone} onChangeText={setPhone} placeholder="+91 98765 43210" keyboardType="phone-pad" />
+              <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: isRelative }} onPress={() => { setIsRelative((value) => !value); setRelationship(''); }} style={styles.relative}>
+                <View style={[styles.checkbox, isRelative && styles.checkboxActive]}>{isRelative ? <Text style={styles.checkmark}>✓</Text> : null}</View>
+                <View style={styles.relativeCopy}>
+                  <Text style={styles.relativeTitle}>This patient is a relative</Text>
+                  <Text style={styles.relativeHint}>A separate patient ID and history will be created for this family member. Mobile number is optional.</Text>
+                </View>
+              </Pressable>
+              {isRelative ? <Field label="Relationship" value={relationship} onChangeText={setRelationship} placeholder="e.g. Daughter, parent" /> : null}
+            </>
+          ) : null}
+          <View style={[styles.twoFields, compact && styles.twoFieldsCompact]}>
+            <View style={styles.fieldColumn}><DateTimeField label="Date of birth (optional)" mode="date" value={dateOfBirth} onChangeText={setDateOfBirth} placeholder="25/04/1990" /></View>
+            <View style={styles.fieldColumn}><Field label="Email (optional)" value={email} onChangeText={setEmail} placeholder="patient@example.com" keyboardType="email-address" autoCapitalize="none" /></View>
+          </View>
+          <View style={[styles.twoFields, compact && styles.twoFieldsCompact]}>
+            <View style={styles.fieldColumn}><Field label="Height (cm)" value={height} onChangeText={setHeight} placeholder="e.g. 168" keyboardType="decimal-pad" /></View>
+            <View style={styles.fieldColumn}><Field label="Weight (kg)" value={weight} onChangeText={setWeight} placeholder="e.g. 64.5" keyboardType="decimal-pad" /></View>
+          </View>
+        </Card>
+
+        <Card style={styles.card}>
+          <View style={styles.cardHeading}>
+            <View style={styles.sectionIcon}><QrCode size={16} color={theme.color.green} /></View>
+            <View><Text style={styles.sectionTitle}>Visit & clinical history</Text><Text style={styles.sectionHint}>Record the essentials for a clear, time-stamped history.</Text></View>
+          </View>
+          <Text style={styles.fieldLabel}>Select hospital / clinic</Text>
+          <View style={styles.clinicPicker}>
+            {clinics.map((clinic) => (
+              <Pressable key={clinic.id} onPress={() => setClinicSlug(clinic.id)} style={[styles.clinicChip, clinicSlug === clinic.id && styles.clinicChipActive]}>
+                <Text style={[styles.clinicChipText, clinicSlug === clinic.id && styles.clinicChipTextActive]}>{clinic.name}</Text>
+              </Pressable>
+            ))}
+          </View>
+          <Text style={styles.fieldLabel}>Case category</Text>
+          <View style={styles.dropdown}>
+            <Pressable accessibilityRole="button" onPress={() => setCaseCategoryOpen((open) => !open)} style={styles.dropdownButton}>
+              <Text style={styles.dropdownValue}>
+                {caseCategories.find((category) => category.value === caseCategory)?.label ?? 'Choose category'}
+              </Text>
+              <ChevronDown size={17} color={theme.color.inkSoft} />
+            </Pressable>
+            {caseCategoryOpen ? (
+              <View style={styles.dropdownMenu}>
+                {caseCategories.map((category) => (
+                  <Pressable
+                    key={category.value}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: caseCategory === category.value }}
+                    onPress={() => {
+                      setCaseCategory(category.value);
+                      setCaseTypeId(String(caseTypes.find((item) => item.category === category.value)?.id ?? ''));
+                      setCaseCategoryOpen(false);
+                    }}
+                    style={styles.dropdownOption}
+                  >
+                    <Text style={styles.dropdownValue}>{category.label}</Text>
+                  </Pressable>
+                ))}
+              </View>
+            ) : null}
+          </View>
+          <Text style={styles.fieldLabel}>
+            {caseCategory === 'consultation' ? 'Visit type' : caseCategory === 'procedures' ? 'Procedure' : 'Surgery'}
+          </Text>
+          <View style={styles.clinicPicker}>
+            {availableCaseTypes.map((item) => (
+              <Pressable
+                key={item.id}
+                accessibilityRole="button"
+                accessibilityState={{ selected: caseTypeId === String(item.id) }}
+                onPress={() => setCaseTypeId(String(item.id))}
+                style={[styles.clinicChip, caseTypeId === String(item.id) && styles.clinicChipActive]}
+              >
+                <Text style={[styles.clinicChipText, caseTypeId === String(item.id) && styles.clinicChipTextActive]}>
+                  {item.name}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+          <View style={[styles.twoFields, compact && styles.twoFieldsCompact]}>
+            <View style={styles.fieldColumn}><DateTimeField label="Visit date" mode="date" value={visitDate} onChangeText={setVisitDate} placeholder="05/11/2026" /></View>
+            <View style={styles.fieldColumn}><Field label="Chief complaint (optional)" value={complaint} onChangeText={setComplaint} placeholder="Reason for visit" /></View>
+          </View>
+          <Field label="Relevant patient history (optional)" value={history} onChangeText={setHistory} placeholder="Symptoms, duration, relevant medical or surgical history…" multiline />
+          <View style={[styles.twoFields, compact && styles.twoFieldsCompact]}>
+            <View style={styles.fieldColumn}><Field label="Assessment / diagnosis (optional)" value={diagnosis} onChangeText={setDiagnosis} placeholder="Clinical assessment" multiline /></View>
+            <View style={styles.fieldColumn}><Field label="Plan / treatment (optional)" value={plan} onChangeText={setPlan} placeholder="Plan and follow-up" multiline /></View>
+          </View>
+          <Text style={styles.fieldLabel}>Attach a report or screenshot</Text>
+          <Pressable onPress={() => void chooseAttachment()} style={styles.uploadBox}>
+            {attachment?.uri ? (
+              <Image source={{ uri: attachment.uri }} style={styles.preview} resizeMode="cover" />
+            ) : (
+              <View style={styles.uploadContent}>
+                <View style={styles.uploadIcon}><Camera size={19} color={theme.color.green} /></View>
+                <Text style={styles.uploadTitle}>Choose an image from this device</Text>
+                <Text style={styles.uploadHint}>JPEG or PNG · up to 10 MB · stored privately with this visit</Text>
+              </View>
+            )}
+          </Pressable>
+          {attachment?.fileName ? <Text style={styles.attachmentName}>{attachment.fileName}</Text> : null}
+        </Card>
+
+        <Card style={styles.card}>
+          <View style={styles.cardHeading}>
+            <View style={[styles.sectionIcon, styles.sectionIconGold]}><Text style={styles.rupee}>₹</Text></View>
+            <View><Text style={styles.sectionTitle}>Visit payment</Text><Text style={styles.sectionHint}>Select the payment status first. Pending visits save without requesting an amount.</Text></View>
+          </View>
+          <Text style={styles.fieldLabel}>Payment status</Text>
+          <View style={styles.paymentOptions}>
+            {([
+              { value: 'pending', label: 'Payment pending' },
+              { value: 'paid', label: 'Paid' },
+            ] as const).map((option) => (
+              <Pressable key={option.value} onPress={() => setPaymentStatus(option.value)} style={[styles.paymentOption, paymentStatus === option.value && styles.paymentOptionActive]}>
+                <Text style={[styles.paymentOptionText, paymentStatus === option.value && styles.paymentOptionTextActive]}>{option.label}</Text>
+              </Pressable>
+            ))}
+          </View>
+          {paymentStatus === 'paid' ? (
+            <>
+              <View style={[styles.twoFields, compact && styles.twoFieldsCompact]}>
+                <View style={styles.fieldColumn}>
+                  <Field label="Amount received (INR)" value={fee} onChangeText={setFee} placeholder="0.00" keyboardType="decimal-pad" />
+                </View>
+                <View style={styles.fieldColumn}>
+                  <DateTimeField label="Payment date" mode="date" value={paymentDate} onChangeText={setPaymentDate} placeholder="05/11/2026" />
+                </View>
+              </View>
+              <Text style={styles.fieldLabel}>Mode of payment</Text>
+              <View style={styles.paymentOptions}>
+                {([
+                  { value: 'cash', label: 'Cash' },
+                  { value: 'online', label: 'Online' },
+                ] as const).map((option) => (
+                  <Pressable key={option.value} onPress={() => setPaymentMode(option.value)} style={[styles.paymentOption, paymentMode === option.value && styles.paymentOptionActive]}>
+                    <Text style={[styles.paymentOptionText, paymentMode === option.value && styles.paymentOptionTextActive]}>{option.label}</Text>
+                  </Pressable>
+                ))}
+              </View>
+            </>
+          ) : null}
+        </Card>
+        <AppButton onPress={() => void saveRecord()} disabled={busy}>
+          {busy ? 'Saving securely…' : 'Save patient history'}
+        </AppButton>
+        <Text style={styles.footerNote}>Records are private to authorised clinical staff. Uploaded attachments are stored in a private bucket.</Text>
+      </View>
+    </StaffArea>
+  );
+}
+
+const styles = StyleSheet.create({
+  content: { gap: 16, paddingBottom: 40 },
+  card: { padding: 20 },
+  cardHeading: { flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 17 },
+  sectionIcon: { width: 36, height: 36, borderRadius: 13, backgroundColor: theme.color.mint, alignItems: 'center', justifyContent: 'center' },
+  sectionIconCoral: { backgroundColor: theme.color.coralSoft },
+  sectionIconGold: { backgroundColor: theme.color.coralSoft },
+  rupee: { color: theme.color.gold, fontSize: 17, fontWeight: '700' },
+  paymentOptions: { flexDirection: 'row', gap: 8, marginBottom: 8 },
+  paymentOption: { borderWidth: 1, borderColor: theme.color.line, borderRadius: 17, paddingHorizontal: 13, paddingVertical: 9 },
+  paymentOptionActive: { backgroundColor: theme.color.ink, borderColor: theme.color.ink },
+  paymentOptionText: { color: theme.color.ink, fontSize: 13, fontWeight: '700' },
+  paymentOptionTextActive: { color: theme.color.white },
+  sectionTitle: { color: theme.color.ink, fontSize: 16, fontWeight: '700' },
+  sectionHint: { color: theme.color.muted, fontSize: 13, lineHeight: 19, marginTop: 4 },
+  lookupRow: { flexDirection: 'row', alignItems: 'flex-end', gap: 10 },
+  lookupField: { flex: 1 },
+  patientMatch: { paddingVertical: 9, paddingHorizontal: 11, borderTopWidth: 1, borderColor: theme.color.line },
+  patientMatchPhone: { color: theme.color.muted, fontSize: 13, marginTop: 3 },
+  linkedPatient: { color: theme.color.green, fontSize: 14, fontWeight: '700', marginTop: 4 },
+  twoFields: { flexDirection: 'row', gap: 12 },
+  relative: { flexDirection: 'row', alignItems: 'flex-start', gap: 10, paddingVertical: 10 },
+  checkbox: { width: 21, height: 21, borderRadius: 6, borderWidth: 1, borderColor: theme.color.line, alignItems: 'center', justifyContent: 'center' },
+  checkboxActive: { backgroundColor: theme.color.ink, borderColor: theme.color.ink },
+  checkmark: { color: theme.color.white, fontSize: 14, fontWeight: '800' },
+  relativeCopy: { flex: 1, gap: 3 },
+  relativeTitle: { color: theme.color.ink, fontSize: 15, fontWeight: '700' },
+  relativeHint: { color: theme.color.muted, fontSize: 13, lineHeight: 19 },
+  fieldColumn: { flex: 1 },
+  fieldLabel: { color: theme.color.ink, fontSize: 15, fontWeight: '700', marginBottom: 10 },
+  twoFieldsCompact: { flexDirection: 'column', gap: 0 },
+  dropdown: { marginBottom: 17, zIndex: 2 },
+  dropdownButton: { minHeight: 48, borderWidth: 1, borderColor: theme.color.line, borderRadius: 13, paddingHorizontal: 14, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', backgroundColor: theme.color.white },
+  dropdownValue: { color: theme.color.ink, fontSize: 14, fontWeight: '600' },
+  dropdownMenu: { marginTop: 5, borderWidth: 1, borderColor: theme.color.line, borderRadius: 13, backgroundColor: theme.color.white, overflow: 'hidden' },
+  dropdownOption: { paddingHorizontal: 14, paddingVertical: 12, borderBottomWidth: 1, borderColor: theme.color.line },
+  clinicPicker: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 17 },
+  clinicChip: { borderWidth: 1, borderColor: theme.color.line, borderRadius: 20, paddingHorizontal: 13, paddingVertical: 10 },
+  clinicChipActive: { backgroundColor: theme.color.ink, borderColor: theme.color.ink },
+  clinicChipText: { color: theme.color.ink, fontSize: 13, fontWeight: '600' },
+  clinicChipTextActive: { color: theme.color.white },
+  uploadBox: { minHeight: 150, borderWidth: 1, borderStyle: 'dashed', borderColor: theme.color.mintDark, borderRadius: 15, backgroundColor: theme.color.paper, overflow: 'hidden', alignItems: 'center', justifyContent: 'center' },
+  uploadContent: { alignItems: 'center', padding: 20, gap: 7 },
+  uploadIcon: { width: 41, height: 41, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.color.mint },
+  uploadTitle: { color: theme.color.ink, fontSize: 14, fontWeight: '700' },
+  uploadHint: { color: theme.color.muted, fontSize: 13, textAlign: 'center' },
+  preview: { width: '100%', height: 180 },
+  attachmentName: { color: theme.color.green, fontSize: 13, marginTop: 8 },
+  savedCard: { flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: theme.color.mint, flexWrap: 'wrap' },
+  savedIcon: { width: 34, height: 34, borderRadius: 12, backgroundColor: theme.color.mintDark, alignItems: 'center', justifyContent: 'center' },
+  savedCopy: { flex: 1 },
+  savedActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  savedTitle: { color: theme.color.ink, fontSize: 15, fontWeight: '700' },
+  savedText: { color: theme.color.muted, fontSize: 13, lineHeight: 19, marginTop: 4 },
+  footerNote: { color: theme.color.muted, fontSize: 13, textAlign: 'center' },
+});

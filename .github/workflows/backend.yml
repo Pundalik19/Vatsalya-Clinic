@@ -1,0 +1,78 @@
+name: Backend safety checks
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npx expo config --type public
+      - run: npx expo export --platform web
+
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: pdo_mysql
+      - name: Check PHP syntax
+        run: find backend -name '*.php' -print0 | xargs -0 -n1 php -l
+      - name: Test legacy route policy
+        run: php backend/tests/legacy_route_policy_test.php
+      - name: Create migration test databases
+        run: |
+          mysql -h127.0.0.1 -uroot -proot -e "CREATE DATABASE vatsalya_existing; CREATE DATABASE vatsalya_fresh;"
+          mysql -h127.0.0.1 -uroot -proot vatsalya_existing < backend/database.sql
+          mysql -h127.0.0.1 -uroot -proot vatsalya_fresh < backend/database.sql
+          mysql -h127.0.0.1 -uroot -proot vatsalya_existing < backend/tests/migration_fixture.sql
+      - name: Apply tenant migrations to existing and empty schemas
+        run: |
+          for database in vatsalya_existing vatsalya_fresh; do
+            mysql -h127.0.0.1 -uroot -proot "$database" < backend/migrations/20261209_multi_tenant_foundation.sql
+            mysql -h127.0.0.1 -uroot -proot "$database" < backend/migrations/20261210_tenant_integrity_constraints.sql
+            mysql -h127.0.0.1 -uroot -proot "$database" < backend/migrations/20261211_public_tenant_booking.sql
+          done
+      - name: Verify the Vatsalya seed on a fresh schema
+        env:
+          MYSQL_TEST_DSN: mysql:host=127.0.0.1;dbname=vatsalya_fresh;charset=utf8mb4
+          MYSQL_TEST_USER: root
+          MYSQL_TEST_PASSWORD: root
+        run: php backend/tests/vatsalya_seed_test.php
+      - name: Verify tenant schema constraints
+        env:
+          MYSQL_TEST_DSN: mysql:host=127.0.0.1;dbname=vatsalya_existing;charset=utf8mb4
+          MYSQL_TEST_USER: root
+          MYSQL_TEST_PASSWORD: root
+        run: php backend/tests/tenant_schema_test.php
+      - name: Verify tenant API isolation and permissions
+        env:
+          MYSQL_TEST_DSN: mysql:host=127.0.0.1;dbname=vatsalya_existing;charset=utf8mb4
+          MYSQL_TEST_USER: root
+          MYSQL_TEST_PASSWORD: root
+        run: php backend/tests/tenant_api_integration_test.php

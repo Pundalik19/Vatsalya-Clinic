@@ -3,10 +3,9 @@ import QRCode from 'react-native-qrcode-svg';
 import { ArrowLeft, CalendarDays, FileDown, FileText, MapPin, Paperclip } from 'lucide-react-native';
 import { useCallback, useRef, useState } from 'react';
 import { Image, Linking, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
-import { useAuth } from '@/auth/AuthProvider';
 import { StaffArea } from '@/components/StaffArea';
 import { AppButton, Card, Notice } from '@/components/ui';
-import { clinics as availableClinics } from '@/constants/clinics';
+import { clinicBrand } from '@/constants/clinic-brand';
 import { theme } from '@/constants/theme';
 import { formatDateDisplay, formatDateTimeDisplay } from '@/lib/dates';
 import { apiGet } from '@/lib/api';
@@ -77,6 +76,11 @@ function recordedAge(patient: Pick<Patient, 'date_of_birth' | 'age_years'>) {
 
 function patientHistoryHtml(patient: Patient, records: PatientRecord[]) {
   const age = recordedAge(patient);
+  const credentials = [
+    clinicBrand.doctorRole,
+    ...clinicBrand.credentials,
+    clinicBrand.registration,
+  ].filter(Boolean).join(' · ');
   const recordSections = records.map((record) => {
     const attachments = record.attachments.length
       ? `<section><h3>Attached reports</h3><p>${record.attachments.map((file) => escapeHtml(file.file_name)).join(' · ')}</p></section>`
@@ -115,7 +119,7 @@ function patientHistoryHtml(patient: Patient, records: PatientRecord[]) {
     footer{margin:20px 27px 0;padding:13px 0 18px;border-top:1px solid ${theme.color.line};color:${theme.color.muted};font-size:9px}
     @media print{body{max-width:none;background:#fff}.sheet{break-inside:auto}.content{padding:21px 24px}.visit{box-shadow:none}}
     @media(max-width:540px){.patient-grid{grid-template-columns:1fr}.masthead,.content{padding-left:17px;padding-right:17px}}
-  </style></head><body><main class="sheet"><header class="masthead"><div><div class="brand">Vatsalya Mother and Child Care Clinic</div><div class="confidential">PATIENT RECORD · CONFIDENTIAL</div></div><div class="doctor">Vatsalya Clinic<small>Mapusa, Goa · +91 98344 60085</small></div></header>
+  </style></head><body><main class="sheet"><header class="masthead"><div><div class="brand">${escapeHtml(clinicBrand.tenantName)}</div><div class="confidential">PATIENT RECORD · CONFIDENTIAL</div></div><div class="doctor">${escapeHtml(clinicBrand.doctorName)}<small>${escapeHtml(credentials)}<br>${escapeHtml(clinicBrand.phone)}</small></div></header>
     <div class="content"><div class="title-row"><div><div class="eyebrow">Care across every visit</div><h1>Patient history</h1></div><div class="generated">Prepared on<br><strong>${escapeHtml(formatDateTimeDisplay(new Date()))}</strong></div></div>
     <section class="patient"><div class="patient-name">${escapeHtml(patient.full_name)}</div><div class="patient-id">PATIENT ID · ${escapeHtml(patient.patient_code)}</div>
     <div class="patient-grid"><div><strong>Mobile</strong> · ${escapeHtml(patient.phone ?? 'No mobile number')}${patient.email ? ` · ${escapeHtml(patient.email)}` : ''}</div>
@@ -131,7 +135,6 @@ export default function PatientHistoryScreen() {
   const { width } = useWindowDimensions();
   const compact = width < 760;
   const { id } = useLocalSearchParams<{ id: string }>();
-  const { profile } = useAuth();
   const [patient, setPatient] = useState<Patient | null>(null);
   const [records, setRecords] = useState<PatientRecord[]>([]);
   const [clinicFilter, setClinicFilter] = useState('');
@@ -142,7 +145,7 @@ export default function PatientHistoryScreen() {
   const requestSequence = useRef(0);
 
   const loadHistory = useCallback(async () => {
-    if (!id || (profile?.role !== 'doctor' && profile?.role !== 'admin')) {
+    if (!id) {
       setLoading(false);
       return;
     }
@@ -150,7 +153,7 @@ export default function PatientHistoryScreen() {
     setLoading(true);
     setError(null);
     try {
-      const history = await apiGet<{ patient: Patient; records: PatientRecord[] }>('patient-history', { id, clinic: clinicFilter || undefined });
+      const history = await apiGet<{ patient: Patient; records: PatientRecord[] }>('mt-patient-history', { id, clinic: clinicFilter || undefined });
       if (requestId !== requestSequence.current) return;
       setPatient(history.patient);
       setRecords(history.records);
@@ -160,7 +163,7 @@ export default function PatientHistoryScreen() {
     } finally {
       if (requestId === requestSequence.current) setLoading(false);
     }
-  }, [clinicFilter, id, profile?.role]);
+  }, [clinicFilter, id]);
 
   useFocusEffect(useCallback(() => {
     void loadHistory();
@@ -216,10 +219,18 @@ export default function PatientHistoryScreen() {
                 </Text>
               </View>
               <View style={styles.qrCard}>
-                <QRCode value={`vatsalya:patient:${patient.patient_code}`} size={86} color={theme.color.ink} backgroundColor={theme.color.white} />
+                <QRCode value={`${clinicBrand.id}:patient:${patient.patient_code}`} size={86} color={theme.color.ink} backgroundColor={theme.color.white} />
                 <Text style={styles.qrCaption}>SCAN PATIENT ID</Text>
               </View>
               <AppButton compact onPress={() => router.push({ pathname: '/admin/new-record', params: { patient_id: patient.id } })}>Add visit</AppButton>
+              <AppButton
+                compact
+                variant="outline"
+                icon={<FileText size={14} color={theme.color.ink} />}
+                onPress={() => router.push({ pathname: '/admin/prescriptions', params: { patient_id: patient.id } } as never)}
+              >
+                Prescriptions
+              </AppButton>
               <AppButton compact variant="outline" disabled={pdfBusy || loading} onPress={() => void downloadPatientPdf()} icon={<FileDown size={15} color={theme.color.ink} />}>
                 {pdfBusy ? 'Preparing PDF…' : 'Download patient PDF'}
               </AppButton>
@@ -233,7 +244,7 @@ export default function PatientHistoryScreen() {
               <Pressable onPress={() => setClinicFilter('')} style={[styles.filterChip, !clinicFilter && styles.filterChipActive]}>
                 <Text style={[styles.filterText, !clinicFilter && styles.filterTextActive]}>All clinics</Text>
               </Pressable>
-              {availableClinics.map((clinic) => (
+              {clinicBrand.locations.map((clinic) => (
                 <Pressable key={clinic.id} onPress={() => setClinicFilter(clinic.id)} style={[styles.filterChip, clinicFilter === clinic.id && styles.filterChipActive]}>
                   <Text style={[styles.filterText, clinicFilter === clinic.id && styles.filterTextActive]}>{clinic.name}</Text>
                 </Pressable>

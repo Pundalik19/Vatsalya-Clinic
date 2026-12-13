@@ -7,6 +7,7 @@ import { RevenueChart, type RevenueSlice } from '@/components/RevenueChart';
 import { IncomeBarChart, type IncomeClinic } from '@/components/IncomeBarChart';
 import { StaffArea } from '@/components/StaffArea';
 import { AppButton, Card, Field, Notice } from '@/components/ui';
+import { clinicBrand } from '@/constants/clinic-brand';
 import { DateTimeField } from '@/components/DateTimeField';
 import { initialReportDateRange, isValidReportDateRange, ReportDateFilter, reportRangeLabel, type ReportDateRange } from '@/components/ReportDateFilter';
 import { theme } from '@/constants/theme';
@@ -147,6 +148,7 @@ function isOtherIncomeEntry(value: unknown): value is OtherIncomeEntry {
 export default function ReportsScreen() {
   const { width } = useWindowDimensions();
   const compact = width < 820;
+  const inlinePaymentFields = width >= 640;
   const { profile } = useAuth();
   const [entries, setEntries] = useState<RevenueEntry[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>([]);
@@ -428,7 +430,7 @@ export default function ReportsScreen() {
       const stamp = new Date().toISOString().slice(0, 10);
       if (kind === 'clinics') {
         const rows: (string | number)[][] = [
-          ['Vatsalya Mother and Child Care Clinic summary', periodName, `Generated ${formatDateTimeDisplay(new Date())}`],
+          [`${clinicBrand.tenantName} summary`, periodName, `Generated ${formatDateTimeDisplay(new Date())}`],
           [],
           ['Clinic', 'Collected revenue (INR)', 'Expenses (INR)', 'Net income (INR)'],
           ...byClinicIncome.map((clinic) => [
@@ -439,10 +441,10 @@ export default function ReportsScreen() {
           ]),
           ['Total practice', byClinicIncome.reduce((sum, clinic) => sum + clinic.revenue, 0), totals.periodExpenses, byClinicIncome.reduce((sum, clinic) => sum + clinic.revenue - clinic.expenses, 0)],
         ];
-        await exportCsv(`vatsalya-clinic-summary-${periodName}-${stamp}.csv`, rows);
+        await exportCsv(`${clinicBrand.appSlug}-summary-${periodName}-${stamp}.csv`, rows);
       } else {
         const rows: (string | number)[][] = [
-          ['Vatsalya Clinic revenue and expense report', periodName, `Generated ${formatDateTimeDisplay(new Date())}`],
+          [`${clinicBrand.appName} revenue and expense report`, periodName, `Generated ${formatDateTimeDisplay(new Date())}`],
           [],
           ['Entry type', 'Visit / expense date & time', 'Payment date & time', 'Clinic', 'Reference / category', 'Description', 'Gross (INR)', 'Discount (INR)', 'Net payable (INR)', 'Collected (INR)', 'Balance (INR)', 'Status', 'Payment mode', 'Remarks'],
           ...filtered.map((entry) => [
@@ -494,7 +496,7 @@ export default function ReportsScreen() {
             '',
           ]),
         ];
-        await exportCsv(`vatsalya-clinic-transactions-${periodName}-${stamp}.csv`, rows);
+        await exportCsv(`${clinicBrand.appSlug}-transactions-${periodName}-${stamp}.csv`, rows);
       }
     } catch (exportError) {
       setError(exportError instanceof Error ? exportError.message : 'Could not export this report.');
@@ -841,14 +843,27 @@ export default function ReportsScreen() {
                 </View>
                 <View style={styles.billRight}>
                   <Text style={[styles.billStatus, entry.payment_status === 'paid' && styles.billStatusPaid]}>{entry.payment_status}</Text>
-                  {entry.payment_status === 'paid' ? (
-                    <>
-                      <Text style={styles.billAmount}>₹{Number(entry.amount_paid ?? entry.amount).toLocaleString('en-IN')}</Text>
-                      <Text style={styles.billDate}>{formatDateTimeDisplay(entry.paid_at)} · {entry.payment_mode ?? 'Mode not recorded'}</Text>
-                    </>
+                  <Text style={styles.billAmount}>
+                    Collected ₹{Number(entry.amount_paid ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                  </Text>
+                  <Text style={styles.billDate}>
+                    Bill ₹{Number(entry.gross_amount ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                    {' · '}Discount ₹{Number(entry.discount_amount ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                    {' · '}Net ₹{Number(entry.amount ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                  </Text>
+                  {Number(entry.balance_amount ?? 0) > 0 ? (
+                    <Text style={styles.billBalance}>
+                      Due ₹{Number(entry.balance_amount).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                    </Text>
+                  ) : entry.payment_status === 'paid' ? (
+                    <Text style={styles.billDate}>Paid in full</Text>
                   ) : (
-                    <Text style={styles.billBalance}>Payment amount not entered</Text>
+                    <Text style={styles.billDate}>No balance recorded</Text>
                   )}
+                  <Text style={styles.billDate}>
+                    {entry.paid_at ? formatDateTimeDisplay(entry.paid_at) : 'No payment recorded'}
+                    {entry.payment_mode ? ` · ${entry.payment_mode.toUpperCase()}` : ''}
+                  </Text>
                   {entry.payment_status === 'pending' && settlementId !== entry.id ? (
                     <AppButton compact onPress={() => {
                       setSettlementId(entry.id);
@@ -863,8 +878,14 @@ export default function ReportsScreen() {
               </View>
               {entry.payment_status === 'pending' && settlementId === entry.id ? (
                 <View style={styles.settlementForm}>
-                  <Field label="Amount received (INR)" value={settlementAmount} onChangeText={setSettlementAmount} placeholder="0.00" keyboardType="decimal-pad" />
-                  <DateTimeField label="Payment date" mode="date" value={settlementDate} onChangeText={setSettlementDate} placeholder="05/11/2026" />
+                  <View style={[styles.settlementFieldsRow, inlinePaymentFields && styles.settlementFieldsRowInline]}>
+                    <View style={styles.settlementField}>
+                      <Field label="Amount received (INR)" value={settlementAmount} onChangeText={setSettlementAmount} placeholder="0.00" keyboardType="decimal-pad" />
+                    </View>
+                    <View style={styles.settlementField}>
+                      <DateTimeField label="Payment date" mode="date" value={settlementDate} onChangeText={setSettlementDate} placeholder="05/11/2026" />
+                    </View>
+                  </View>
                   <Field label="Payment remark (optional)" value={settlementRemarks} onChangeText={setSettlementRemarks} placeholder="Add context for this payment" maxLength={500} multiline />
                   <View style={styles.revenueTabs}>
                     {([
@@ -1172,12 +1193,15 @@ const styles = StyleSheet.create({
   billPatientName: { color: theme.color.ink, fontSize: 14, fontWeight: '700' },
   billMeta: { color: theme.color.muted, fontSize: 13 },
   billDate: { color: theme.color.muted, fontSize: 13 },
-  billRight: { alignItems: 'flex-end', gap: 4, minWidth: 75 },
+  billRight: { alignItems: 'flex-end', gap: 4, minWidth: 180, maxWidth: 260 },
   billStatus: { color: theme.color.coral, fontSize: 13, fontWeight: '800', textTransform: 'uppercase' },
   billStatusPaid: { color: theme.color.green },
   billAmount: { color: theme.color.ink, fontSize: 14, fontWeight: '700', minWidth: 65, textAlign: 'right' },
   billBalance: { color: theme.color.coral, fontSize: 13, fontWeight: '700', textAlign: 'right' },
   settlementForm: { marginTop: 10, padding: 13, borderRadius: 13, backgroundColor: theme.color.paper, gap: 8 },
+  settlementFieldsRow: { flexDirection: 'column', gap: 0 },
+  settlementFieldsRowInline: { flexDirection: 'row', gap: 12 },
+  settlementField: { flex: 1, minWidth: 0 },
   settlementActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   privacyNote: { color: theme.color.muted, fontSize: 13, textAlign: 'center' },
 });

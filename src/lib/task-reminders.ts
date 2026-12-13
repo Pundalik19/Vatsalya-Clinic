@@ -1,5 +1,6 @@
 import { Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
+import { clinicBrand } from '@/constants/clinic-brand';
 
 const storageKey = (taskId: string) => `task-reminder:${taskId}`;
 
@@ -40,7 +41,7 @@ export async function scheduleTaskReminder(taskId: string, title: string, remind
     const delay = reminderAt.getTime() - Date.now();
     if (delay > 2_147_000_000) return null;
     const reminderId = globalThis.setTimeout(() => {
-      new NotificationApi('Vatsalya Clinic reminder', { body: title });
+      new NotificationApi(`${clinicBrand.appName} reminder`, { body: title });
     }, delay).toString();
     await saveReminderId(taskId, reminderId);
     return reminderId;
@@ -61,7 +62,7 @@ export async function scheduleTaskReminder(taskId: string, title: string, remind
 
   const reminderId = await Notifications.scheduleNotificationAsync({
     content: {
-      title: 'Vatsalya Clinic reminder',
+      title: `${clinicBrand.appName} reminder`,
       body: title,
       data: { taskId },
     },

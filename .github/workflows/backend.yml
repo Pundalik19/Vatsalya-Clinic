@@ -47,9 +47,10 @@ jobs:
         run: php backend/tests/legacy_route_policy_test.php
       - name: Create migration test databases
         run: |
-          mysql -h127.0.0.1 -uroot -proot -e "CREATE DATABASE vatsalya_existing; CREATE DATABASE vatsalya_fresh;"
+          mysql -h127.0.0.1 -uroot -proot -e "CREATE DATABASE vatsalya_existing; CREATE DATABASE vatsalya_fresh; CREATE DATABASE tanvi_fresh;"
           mysql -h127.0.0.1 -uroot -proot vatsalya_existing < backend/database.sql
           mysql -h127.0.0.1 -uroot -proot vatsalya_fresh < backend/database.sql
+          mysql -h127.0.0.1 -uroot -proot tanvi_fresh < backend/database.sql
           mysql -h127.0.0.1 -uroot -proot vatsalya_existing < backend/tests/migration_fixture.sql
       - name: Apply tenant migrations to existing and empty schemas
         run: |
@@ -57,7 +58,32 @@ jobs:
             mysql -h127.0.0.1 -uroot -proot "$database" < backend/migrations/20261209_multi_tenant_foundation.sql
             mysql -h127.0.0.1 -uroot -proot "$database" < backend/migrations/20261210_tenant_integrity_constraints.sql
             mysql -h127.0.0.1 -uroot -proot "$database" < backend/migrations/20261211_public_tenant_booking.sql
+            mysql -h127.0.0.1 -uroot -proot "$database" < backend/migrations/20261212_profile_display_ids.sql
+            mysql -h127.0.0.1 -uroot -proot "$database" < backend/migrations/20261213_appointment_specialties.sql
+            mysql -h127.0.0.1 -uroot -proot "$database" < backend/migrations/20261214_clinic_prescriptions.sql
+            mysql -h127.0.0.1 -uroot -proot "$database" < backend/migrations/20261215_ophthalmology_specialty.sql
+            mysql -h127.0.0.1 -uroot -proot "$database" < backend/migrations/20261217_prescription_templates.sql
           done
+      - name: Build a separate Dr Tanvi database
+        run: |
+          for migration in \
+            20261209_multi_tenant_foundation.sql \
+            20261210_tenant_integrity_constraints.sql \
+            20261211_public_tenant_booking.sql \
+            20261212_profile_display_ids.sql \
+            20261213_appointment_specialties.sql \
+            20261214_clinic_prescriptions.sql \
+            20261215_ophthalmology_specialty.sql \
+            20261216_dr_tanvi_deployment_seed.sql \
+            20261217_prescription_templates.sql; do
+            mysql -h127.0.0.1 -uroot -proot tanvi_fresh < "backend/migrations/$migration"
+          done
+      - name: Verify the dedicated Dr Tanvi seed
+        env:
+          MYSQL_TEST_DSN: mysql:host=127.0.0.1;dbname=tanvi_fresh;charset=utf8mb4
+          MYSQL_TEST_USER: root
+          MYSQL_TEST_PASSWORD: root
+        run: php backend/tests/dr_tanvi_seed_test.php
       - name: Verify the Vatsalya seed on a fresh schema
         env:
           MYSQL_TEST_DSN: mysql:host=127.0.0.1;dbname=vatsalya_fresh;charset=utf8mb4
@@ -70,6 +96,12 @@ jobs:
           MYSQL_TEST_USER: root
           MYSQL_TEST_PASSWORD: root
         run: php backend/tests/tenant_schema_test.php
+      - name: Verify tenant API isolation and permissions
+        env:
+          MYSQL_TEST_DSN: mysql:host=127.0.0.1;dbname=vatsalya_existing;charset=utf8mb4
+          MYSQL_TEST_USER: root
+          MYSQL_TEST_PASSWORD: root
+        run: php backend/tests/tenant_api_integration_test.php
       - name: Verify tenant API isolation and permissions
         env:
           MYSQL_TEST_DSN: mysql:host=127.0.0.1;dbname=vatsalya_existing;charset=utf8mb4

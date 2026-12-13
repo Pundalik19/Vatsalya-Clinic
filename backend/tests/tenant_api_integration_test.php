@@ -17,6 +17,7 @@ $db = new PDO($dsn, $username, $password, [
 $ownerId = '80000000-0000-4000-8000-000000000001';
 $tenantId = '90000000-0000-4000-8000-000000000001';
 $staffId = '90000000-0000-4000-8000-000000000006';
+$doctorId = '90000000-0000-4000-8000-000000000007';
 $ownerToken = str_repeat('a', 64);
 $staffToken = str_repeat('b', 64);
 $testAppointmentStart = new DateTimeImmutable('next monday 10:00', new DateTimeZone('Asia/Kolkata'));
@@ -36,12 +37,17 @@ if ($fixturePatientId === '') {
 
 $db->prepare('INSERT INTO profiles (user_id, full_name, phone, role) VALUES (?, ?, ?, ?)')
     ->execute([$staffId, 'Integration Receptionist', '+15551230006', 'patient']);
+$db->prepare('INSERT INTO profiles (user_id, full_name, phone, role) VALUES (?, ?, ?, ?)')
+    ->execute([$doctorId, 'Integration Paediatrician', '+15551230007', 'doctor']);
 $db->prepare(
     "INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES (?, ?, 'owner')"
 )->execute([$tenantId, $ownerId]);
 $db->prepare(
     "INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES (?, ?, 'receptionist')"
 )->execute([$tenantId, $staffId]);
+$db->prepare(
+    "INSERT INTO tenant_memberships (tenant_id, user_id, role, clinical_specialty) VALUES (?, ?, 'doctor', 'pediatrician')"
+)->execute([$tenantId, $doctorId]);
 $db->prepare(
     'INSERT INTO patients (tenant_id, patient_code, created_by, full_name, clinic_id)
      VALUES (?, ?, ?, ?, ?)'
@@ -223,6 +229,24 @@ try {
     );
     $assertStatus(
         $request(
+            'tenant-create',
+            'POST',
+            $ownerToken,
+            $tenantId,
+            [],
+            [
+                'name' => 'Unapproved public workspace',
+                'slug' => 'unapproved-public-workspace',
+                'clinic_name' => 'Unapproved clinic',
+                'address' => 'Test address',
+                'phone' => '5551230000',
+            ],
+        ),
+        403,
+        'An authenticated user cannot grant themselves owner access by creating a workspace',
+    );
+    $assertStatus(
+        $request(
             'mt-module',
             'GET',
             $staffToken,
@@ -243,6 +267,500 @@ try {
     ) {
         throw new RuntimeException('The tenant patient list returned records outside the receptionist’s clinic.');
     }
+    $appointment = $assertStatus(
+        $request(
+            'mt-module',
+            'POST',
+            $ownerToken,
+            $tenantId,
+            ['module' => 'appointments'],
+            [
+                'clinic_id' => $clinicId,
+                'patient_id' => $patientId,
+                'appointment_at' => $testAppointmentStart->format('Y-m-d H:i:s'),
+                'service_type' => 'OPD',
+                'specialty' => 'pediatrician',
+                'doctor_user_id' => $doctorId,
+            ],
+        ),
+        201,
+        'The owner can create an appointment with an active specialty doctor',
+    );
+    $appointmentList = $assertStatus(
+        $request(
+            'mt-module',
+            'GET',
+            $ownerToken,
+            $tenantId,
+            [
+                'module' => 'appointments',
+                'from' => $testAppointmentStart->format('Y-m-d'),
+                'to' => $testAppointmentStart->format('Y-m-d'),
+                'clinic_id' => $clinicId,
+            ],
+        ),
+        200,
+        'Appointment date and clinic filters return tenant-scoped appointments',
+    );
+    if (
+        count($appointmentList['appointments'] ?? []) !== 1
+        || (string)($appointmentList['appointments'][0]['id'] ?? '') !== (string)($appointment['id'] ?? '')
+        || ($appointmentList['appointments'][0]['doctor_name'] ?? null) !== 'Integration Paediatrician'
+        || ($appointmentList['appointments'][0]['specialty'] ?? null) !== 'pediatrician'
+    ) {
+        throw new RuntimeException('The filtered appointment list is missing its specialty doctor or appointment.');
+    }
+    $assertStatus(
+        $request(
+            'mt-module',
+            'GET',
+            $ownerToken,
+            $tenantId,
+            ['module' => 'appointments', 'from' => '2026-02-31', 'to' => '2026-02-31'],
+        ),
+        400,
+        'Invalid appointment reporting dates are rejected',
+    );
+    $assertStatus(
+        $request(
+            'mt-module',
+            'GET',
+            $ownerToken,
+            $tenantId,
+            ['module' => 'appointments', 'clinic_id' => $clinicId . ' OR 1=1'],
+        ),
+        404,
+        'Appointment clinic filters do not accept SQL fragments',
+    );
+    $inlineAppointmentAt = $testAppointmentStart->modify('+30 minutes');
+    $inlineAppointment = $assertStatus(
+        $request(
+            'mt-module',
+            'POST',
+            $ownerToken,
+            $tenantId,
+            ['module' => 'appointments'],
+            [
+                'clinic_id' => $clinicId,
+                'patient_name' => 'Inline registration patient',
+                'patient_phone' => '5551230008',
+                'patient_email' => 'inline.patient@example.invalid',
+                'patient_date_of_birth' => '2015-03-04',
+                'appointment_at' => $inlineAppointmentAt->format('Y-m-d H:i:s'),
+                'service_type' => 'OPD',
+                'specialty' => 'pediatrician',
+                'doctor_user_id' => $doctorId,
+            ],
+        ),
+        201,
+        'The owner can create a patient and appointment together',
+    );
+    $inlinePatientQuery = $db->prepare('SELECT full_name, phone, email, date_of_birth FROM patients WHERE id = ? AND tenant_id = ?');
+    $inlinePatientQuery->execute([$inlineAppointment['patient_id'] ?? '', $tenantId]);
+    $inlinePatient = $inlinePatientQuery->fetch();
+    if (
+        !$inlinePatient
+        || $inlinePatient['full_name'] !== 'Inline registration patient'
+        || $inlinePatient['phone'] !== '5551230008'
+        || $inlinePatient['email'] !== 'inline.patient@example.invalid'
+        || $inlinePatient['date_of_birth'] !== '2015-03-04'
+        || !str_starts_with((string)($inlineAppointment['patient_code'] ?? ''), 'PT-')
+    ) {
+        throw new RuntimeException('Inline appointment registration did not persist its patient details and display code.');
+    }
+    $history = $assertStatus(
+        $request(
+            'mt-patient-history',
+            'GET',
+            $ownerToken,
+            $tenantId,
+            ['id' => $patientId],
+        ),
+        200,
+        'The owner can load patient history from the selected tenant',
+    );
+    if (
+        (string)($history['patient']['id'] ?? '') !== $patientId
+        || !is_array($history['records'] ?? null)
+    ) {
+        throw new RuntimeException('The tenant patient history response is missing its patient or visit records.');
+    }
+    $assertStatus(
+        $request('mt-case-types', 'GET', $ownerToken, $tenantId),
+        200,
+        'The owner can load visit categories through the tenant API',
+    );
+    $revenue = $assertStatus(
+        $request(
+            'mt-module',
+            'POST',
+            $ownerToken,
+            $tenantId,
+            ['module' => 'revenue'],
+            [
+                'clinic_id' => $clinicId,
+                'patient_id' => $patientId,
+                'gross_amount' => 500,
+                'discount_amount' => 50,
+                'amount_paid' => 150,
+                'payment_mode' => 'cash',
+                'description' => 'Integration test consultation',
+            ],
+        ),
+        201,
+        'The owner can record a partially paid bill',
+    );
+    $invoice = $assertStatus(
+        $request('mt-invoice', 'GET', $ownerToken, $tenantId, ['id' => (string)$revenue['id']]),
+        200,
+        'The owner can read a bill from the same tenant',
+    );
+    if (
+        ($invoice['invoice']['patients']['patient_code'] ?? null) !== 'FIXTURE-SECOND-0001'
+        || (float)($invoice['invoice']['balance_amount'] ?? 0) !== 300.0
+    ) {
+        throw new RuntimeException('The tenant bill response is missing its patient details or calculated balance.');
+    }
+    $today = (new DateTimeImmutable('now', new DateTimeZone('Asia/Kolkata')))->format('Y-m-d');
+    $revenueReport = $assertStatus(
+        $request(
+            'mt-module',
+            'GET',
+            $ownerToken,
+            $tenantId,
+            [
+                'module' => 'revenue',
+                'from' => $today,
+                'to' => $today,
+                'clinic_id' => $clinicId,
+                'payment_status' => 'pending',
+            ],
+        ),
+        200,
+        'The revenue report filters by clinic, date, and pending status',
+    );
+    if (
+        count($revenueReport['revenue'] ?? []) !== 1
+        || (float)($revenueReport['financial_summary']['billed_total'] ?? 0) !== 450.0
+        || (float)($revenueReport['financial_summary']['collected_total'] ?? 0) !== 150.0
+        || (float)($revenueReport['financial_summary']['pending_balance'] ?? 0) !== 300.0
+        || (int)($revenueReport['financial_summary']['pending_cases'] ?? 0) !== 1
+    ) {
+        throw new RuntimeException('The filtered revenue report returned incorrect collection or balance totals.');
+    }
+    $assertStatus(
+        $request(
+            'mt-module',
+            'GET',
+            $ownerToken,
+            $tenantId,
+            ['module' => 'revenue', 'payment_status' => "pending' OR 1=1 --"],
+        ),
+        400,
+        'The revenue status filter rejects SQL fragments',
+    );
+    $ownerDashboard = $assertStatus(
+        $request('mt-dashboard', 'GET', $ownerToken, $tenantId),
+        200,
+        'The owner dashboard returns module access',
+    );
+    $staffDashboard = $assertStatus(
+        $request('mt-dashboard', 'GET', $staffToken, $tenantId),
+        200,
+        'The receptionist dashboard returns assigned access',
+    );
+    $teamMembers = $assertStatus(
+        $request('tenant-members', 'GET', $ownerToken, $tenantId),
+        200,
+        'The owner can load the clinic member list',
+    );
+    $ownerDisplayId = null;
+    $staffDisplayId = null;
+    foreach ($teamMembers['members'] ?? [] as $member) {
+        if (($member['user_id'] ?? null) === $ownerId) $ownerDisplayId = $member['id'] ?? null;
+        if (($member['user_id'] ?? null) === $staffId) $staffDisplayId = $member['id'] ?? null;
+    }
+    if (
+        ($ownerDashboard['permissions']['appointments']['delete'] ?? false) !== true
+        || ($ownerDashboard['permissions']['prescriptions']['view'] ?? false) !== true
+        || ($ownerDashboard['sharedPermissions']['audit.view'] ?? false) !== true
+        || ($staffDashboard['permissions']['patients']['create'] ?? false) !== true
+        || ($staffDashboard['permissions']['prescriptions']['view'] ?? true) !== false
+        || ($staffDashboard['permissions']['expenses']['view'] ?? true) !== false
+        || ($staffDashboard['sharedPermissions']['clinics.view'] ?? false) !== true
+        || !is_numeric($ownerDashboard['financialTotals']['revenueCollected'] ?? null)
+        || !is_numeric($ownerDashboard['financialTotals']['billedTotal'] ?? null)
+        || !is_numeric($ownerDashboard['financialTotals']['pendingBalance'] ?? null)
+        || !is_numeric($ownerDashboard['financialTotals']['pendingCases'] ?? null)
+        || !is_numeric($ownerDashboard['financialTotals']['expensesTotal'] ?? null)
+        || !is_numeric($ownerDashboard['overview']['appointmentsToday'] ?? null)
+        || !is_numeric($ownerDashboard['overview']['pendingCaseCount'] ?? null)
+        || !is_numeric($ownerDashboard['overview']['upcomingSeminars'] ?? null)
+        || !is_numeric($ownerDashboard['overview']['revenueThisMonth'] ?? null)
+        || !is_numeric($ownerDashboard['overview']['expensesThisMonth'] ?? null)
+        || !is_array($ownerDashboard['upcomingAppointments'] ?? null)
+        || !is_numeric($staffDashboard['overview']['appointmentsToday'] ?? null)
+        || !is_array($staffDashboard['upcomingAppointments'] ?? null)
+        || !array_key_exists('revenueCollected', $staffDashboard['financialTotals'] ?? [])
+        || $staffDashboard['financialTotals']['revenueCollected'] !== null
+        || $staffDashboard['financialTotals']['pendingBalance'] !== null
+        || $staffDashboard['financialTotals']['expensesTotal'] !== null
+        || $staffDashboard['overview']['pendingCaseCount'] !== null
+        || $staffDashboard['overview']['revenueThisMonth'] !== null
+        || $staffDashboard['overview']['expensesThisMonth'] !== null
+        || !is_numeric($ownerDisplayId)
+        || !is_numeric($staffDisplayId)
+        || (string)$ownerDisplayId === (string)$staffDisplayId
+    ) {
+        throw new RuntimeException('The dashboard returned incorrect permissions or numeric profile display IDs.');
+    }
+    $assertStatus(
+        $request('mt-prescription-catalog', 'GET', $staffToken, $tenantId),
+        403,
+        'Receptionists cannot view the prescription master without permission',
+    );
+    $createdMember = $assertStatus(
+        $request(
+            'tenant-members',
+            'POST',
+            $ownerToken,
+            $tenantId,
+            [],
+            [
+                'phone' => '5551230009',
+                'full_name' => 'Integration New Receptionist',
+                'password' => 'Integration-Password-904',
+                'role' => 'receptionist',
+                'clinical_specialty' => null,
+            ],
+        ),
+        201,
+        'An owner can create a staff account and membership together',
+    );
+    if (($createdMember['created_account'] ?? false) !== true) {
+        throw new RuntimeException('Direct staff creation did not report a newly created account.');
+    }
+    $newStaffQuery = $db->prepare('SELECT user_id, password_hash FROM profiles WHERE phone = ?');
+    $newStaffQuery->execute(['+915551230009']);
+    $newStaff = $newStaffQuery->fetch();
+    if (!$newStaff || !password_verify('Integration-Password-904', (string)$newStaff['password_hash'])) {
+        throw new RuntimeException('The newly created staff account does not contain a valid password hash.');
+    }
+    $newStaffToken = str_repeat('d', 64);
+    $otherStaffToken = str_repeat('e', 64);
+    $insertToken->execute([hash('sha256', $newStaffToken), $newStaff['user_id']]);
+    $insertToken->execute([hash('sha256', $otherStaffToken), $newStaff['user_id']]);
+    $assertStatus(
+        $request(
+            'change-password',
+            'POST',
+            $newStaffToken,
+            $tenantId,
+            [],
+            [
+                'current_password' => 'Integration-Password-904',
+                'new_password' => 'Updated-Password-905',
+            ],
+        ),
+        200,
+        'Staff can change their password after verifying the current password',
+    );
+    $updatedStaffQuery = $db->prepare('SELECT password_hash FROM profiles WHERE user_id = ?');
+    $updatedStaffQuery->execute([$newStaff['user_id']]);
+    $remainingSessionCount = $db->prepare('SELECT COUNT(*) FROM api_tokens WHERE user_id = ?');
+    $remainingSessionCount->execute([$newStaff['user_id']]);
+    if (
+        !password_verify('Updated-Password-905', (string)$updatedStaffQuery->fetchColumn())
+        || (int)$remainingSessionCount->fetchColumn() !== 1
+    ) {
+        throw new RuntimeException('Password change failed to update the hash or revoke other active sessions.');
+    }
+
+    $medicine = $assertStatus(
+        $request(
+            'mt-prescription-medicines',
+            'POST',
+            $ownerToken,
+            $tenantId,
+            [],
+            ['name' => 'Integration catalog medicine', 'strength' => 'test-only', 'dosage_form' => 'test form'],
+        ),
+        201,
+        'A clinician-authorised account can add a clinic medicine master item',
+    );
+    $dose = $assertStatus(
+        $request(
+            'mt-prescription-doses',
+            'POST',
+            $ownerToken,
+            $tenantId,
+            [],
+            ['medicine_id' => $medicine['id'], 'dose_label' => 'Integration test dose option'],
+        ),
+        201,
+        'A clinician-authorised account can add a master dose option',
+    );
+    $template = $assertStatus(
+        $request(
+            'mt-prescription-templates',
+            'POST',
+            $ownerToken,
+            $tenantId,
+            [],
+            [
+                'name' => 'Integration test template',
+                'diagnosis' => 'Test-only assessment',
+                'notes' => 'Review before use.',
+                'items' => [[
+                    'medicine_id' => $medicine['id'],
+                    'dose_id' => $dose['id'],
+                    'frequency' => 'Test-only frequency',
+                    'duration' => 'Test-only duration',
+                    'instructions' => 'Test-only directions',
+                ]],
+            ],
+        ),
+        201,
+        'An authorised account can create a tenant-scoped prescription template',
+    );
+    $templateList = $assertStatus(
+        $request('mt-prescription-templates', 'GET', $ownerToken, $tenantId),
+        200,
+        'An authorised account can list templates in its tenant',
+    );
+    $templateRecord = $templateList['templates'][0] ?? null;
+    if (
+        !is_array($templateRecord)
+        || (string)($templateRecord['id'] ?? '') !== (string)($template['id'] ?? '')
+        || ($templateRecord['diagnosis'] ?? null) !== 'Test-only assessment'
+        || count($templateRecord['items'] ?? []) !== 1
+        || ($templateRecord['items'][0]['dose_label'] ?? null) !== 'Integration test dose option'
+    ) {
+        throw new RuntimeException('The prescription template response is missing its tenant-scoped item details.');
+    }
+    $assertStatus(
+        $request(
+            'mt-prescription-templates',
+            'POST',
+            $staffToken,
+            $tenantId,
+            [],
+            ['name' => 'Unauthorised template', 'items' => []],
+        ),
+        403,
+        'A receptionist without prescription-create permission cannot create templates',
+    );
+    $assertStatus(
+        $request(
+            'mt-prescription-templates',
+            'PUT',
+            $ownerToken,
+            '80000000-0000-4000-8000-000000000010',
+            ['id' => (string)$template['id']],
+            [
+                'name' => 'Updated integration template',
+                'diagnosis' => 'Updated test-only assessment',
+                'notes' => 'Review each patient detail.',
+                'items' => [[
+                    'medicine_id' => $medicine['id'],
+                    'dose_id' => $dose['id'],
+                    'frequency' => 'Updated test frequency',
+                    'duration' => 'Updated test duration',
+                    'instructions' => 'Updated test directions',
+                ]],
+            ],
+        ),
+        403,
+        'A user cannot update a template in a tenant where they have no membership',
+    );
+    $assertStatus(
+        $request(
+            'mt-prescription-templates',
+            'PUT',
+            $ownerToken,
+            $tenantId,
+            ['id' => (string)$template['id']],
+            [
+                'name' => 'Updated integration template',
+                'diagnosis' => 'Updated test-only assessment',
+                'notes' => 'Review each patient detail.',
+                'items' => [[
+                    'medicine_id' => $medicine['id'],
+                    'dose_id' => $dose['id'],
+                    'frequency' => 'Updated test frequency',
+                    'duration' => 'Updated test duration',
+                    'instructions' => 'Updated test directions',
+                ]],
+            ],
+        ),
+        200,
+        'An authorised account can update a template in its tenant',
+    );
+    $assertStatus(
+        $request(
+            'mt-prescription-templates',
+            'DELETE',
+            $ownerToken,
+            $tenantId,
+            ['id' => (string)$template['id']],
+        ),
+        200,
+        'An authorised account can archive a template',
+    );
+    $archivedTemplates = $assertStatus(
+        $request('mt-prescription-templates', 'GET', $ownerToken, $tenantId),
+        200,
+        'Archived templates are excluded from the active template list',
+    );
+    if (($archivedTemplates['templates'] ?? null) !== []) {
+        throw new RuntimeException('An archived prescription template remained in the active list.');
+    }
+    $revenueCountBeforePrescription = (int)$db->query(
+        'SELECT COUNT(*) FROM revenue_entries WHERE tenant_id = ' . $db->quote($tenantId)
+    )->fetchColumn();
+    $prescription = $assertStatus(
+        $request(
+            'mt-prescriptions',
+            'POST',
+            $ownerToken,
+            $tenantId,
+            [],
+            [
+                'clinic_id' => $clinicId,
+                'patient_id' => $patientId,
+                'diagnosis' => 'Integration test assessment',
+                'notes' => 'Test-only instructions',
+                'items' => [[
+                    'medicine_id' => $medicine['id'],
+                    'dose_id' => $dose['id'],
+                    'frequency' => 'Test-only frequency',
+                    'duration' => 'Test-only duration',
+                    'instructions' => 'Test-only directions',
+                ]],
+            ],
+        ),
+        201,
+        'A clinician can save a patient-linked prescription',
+    );
+    $prescriptionList = $assertStatus(
+        $request('mt-prescriptions', 'GET', $ownerToken, $tenantId, ['patient_id' => $patientId]),
+        200,
+        'A clinician can retrieve prescriptions for a patient in the same tenant',
+    );
+    $prescriptionRecord = $prescriptionList['prescriptions'][0] ?? null;
+    $revenueCountAfterPrescription = (int)$db->query(
+        'SELECT COUNT(*) FROM revenue_entries WHERE tenant_id = ' . $db->quote($tenantId)
+    )->fetchColumn();
+    if (
+        !is_array($prescriptionRecord)
+        || (string)($prescriptionRecord['id'] ?? '') !== (string)($prescription['id'] ?? '')
+        || ($prescriptionRecord['patient_id'] ?? null) !== $patientId
+        || count($prescriptionRecord['items'] ?? []) !== 1
+        || ($prescriptionRecord['items'][0]['dose_label'] ?? null) !== 'Integration test dose option'
+        || $revenueCountAfterPrescription !== $revenueCountBeforePrescription
+    ) {
+        throw new RuntimeException('The patient prescription response is incomplete or unexpectedly changed clinic billing.');
+    }
     $clinicSchedules = $assertStatus(
         $request('tenant-clinic-schedules', 'GET', $ownerToken, $tenantId),
         200,
@@ -254,6 +772,66 @@ try {
     ) {
         throw new RuntimeException('The clinic schedule list returned missing or cross-tenant clinics.');
     }
+    $blockStart = $testAppointmentStart->modify('+3 days')->setTime(12, 0);
+    $blockEnd = $blockStart->modify('+30 minutes');
+    $block = $assertStatus(
+        $request(
+            'mt-appointment-blocks',
+            'POST',
+            $ownerToken,
+            $tenantId,
+            [],
+            [
+                'clinic_slug' => 'fixture-clinic',
+                'starts_at' => $blockStart->format('Y-m-d\TH:i:sP'),
+                'ends_at' => $blockEnd->format('Y-m-d\TH:i:sP'),
+                'reason' => 'Integration test',
+            ],
+        ),
+        201,
+        'The owner can create a tenant-scoped appointment availability block',
+    );
+    $savedBlock = $db->prepare('SELECT tenant_id, clinic_id FROM appointment_blocks WHERE id = ?');
+    $savedBlock->execute([$block['id'] ?? '']);
+    $savedBlockRow = $savedBlock->fetch();
+    if (
+        !$savedBlockRow
+        || $savedBlockRow['tenant_id'] !== $tenantId
+        || (string)$savedBlockRow['clinic_id'] !== $clinicId
+    ) {
+        throw new RuntimeException('The appointment block was not stored against the selected clinic tenant.');
+    }
+    $assertStatus(
+        $request(
+            'mt-appointment-blocks',
+            'GET',
+            $staffToken,
+            $tenantId,
+        ),
+        200,
+        'A receptionist can view tenant appointment blocks',
+    );
+    $assertStatus(
+        $request(
+            'mt-appointment-blocks',
+            'GET',
+            $ownerToken,
+            '80000000-0000-4000-8000-000000000010',
+        ),
+        403,
+        'An owner cannot list appointment blocks in a tenant without membership',
+    );
+    $assertStatus(
+        $request(
+            'mt-appointment-blocks',
+            'DELETE',
+            $ownerToken,
+            $tenantId,
+            ['id' => (string)$block['id']],
+        ),
+        200,
+        'The owner can remove an appointment block in their tenant',
+    );
     $weekSchedules = [];
     foreach (range(1, 7) as $day) {
         foreach ([1, 2] as $session) {

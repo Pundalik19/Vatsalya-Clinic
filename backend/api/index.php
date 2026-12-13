@@ -252,7 +252,7 @@ function pc_user(PDO $db, bool $required = true): ?array
         return null;
     }
     $statement = $db->prepare(
-        'SELECT p.user_id, p.full_name, p.phone, p.role, t.token_hash
+        'SELECT p.id, p.user_id, p.full_name, p.phone, p.role, t.token_hash
          FROM api_tokens t JOIN profiles p ON p.user_id = t.user_id
          WHERE t.token_hash = ? AND t.expires_at > UTC_TIMESTAMP()'
     );
@@ -312,7 +312,7 @@ function pc_check_auth_rate(PDO $db, array $config): void
 
 function pc_auth_session(PDO $db, string $userId): array
 {
-    $query = $db->prepare('SELECT user_id, full_name, phone, role FROM profiles WHERE user_id = ?');
+    $query = $db->prepare('SELECT id, user_id, full_name, phone, role FROM profiles WHERE user_id = ?');
     $query->execute([$userId]);
     $profile = $query->fetch();
     if (!$profile) {
@@ -328,6 +328,58 @@ function pc_auth_session(PDO $db, string $userId): array
 
 function pc_auth(PDO $db, array $config, string $action, string $method): never
 {
+    if ($action === 'change-password' && $method === 'POST') {
+        $user = pc_user($db);
+        $body = pc_body();
+        $currentPassword = (string)($body['current_password'] ?? '');
+        $newPassword = (string)($body['new_password'] ?? '');
+        if (mb_strlen($currentPassword) < 6 || strlen($currentPassword) > 72) {
+            throw new ApiError('Enter your current password.');
+        }
+        if (mb_strlen($newPassword) < 10 || strlen($newPassword) > 72) {
+            throw new ApiError('Choose a new password with at least 10 characters and no more than 72 UTF-8 bytes.');
+        }
+        pc_check_auth_rate($db, $config);
+        $token = pc_bearer();
+        if ($token === null) {
+            throw new ApiError('Sign in to continue.', 401);
+        }
+        $currentTokenHash = hash('sha256', $token);
+        $db->beginTransaction();
+        try {
+            $profile = $db->prepare('SELECT password_hash FROM profiles WHERE user_id = ? FOR UPDATE');
+            $profile->execute([$user['user_id']]);
+            $passwordHash = $profile->fetchColumn();
+            if (!$passwordHash || !password_verify($currentPassword, (string)$passwordHash)) {
+                throw new ApiError('Your current password is incorrect.', 401);
+            }
+            if (password_verify($newPassword, (string)$passwordHash)) {
+                throw new ApiError('Choose a new password that is different from your current password.');
+            }
+            $db->prepare('UPDATE profiles SET password_hash = ? WHERE user_id = ?')
+                ->execute([password_hash($newPassword, PASSWORD_DEFAULT), $user['user_id']]);
+            $db->prepare('DELETE FROM api_tokens WHERE user_id = ? AND token_hash <> ?')
+                ->execute([$user['user_id'], $currentTokenHash]);
+            $db->prepare(
+                "INSERT INTO tenant_audit_logs (tenant_id, actor_id, action, resource_type, resource_id, request_method)
+                 SELECT tenant_id, ?, 'account.password_changed', 'profile', ?, ?
+                 FROM tenant_memberships WHERE user_id = ? AND is_active = 1"
+            )->execute([
+                $user['user_id'],
+                $user['user_id'],
+                strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'POST')),
+                $user['user_id'],
+            ]);
+            $db->commit();
+        } catch (Throwable $error) {
+            if ($db->inTransaction()) {
+                $db->rollBack();
+            }
+            throw $error;
+        }
+        pc_json(['ok' => true, 'message' => 'Password changed. Other active sessions have been signed out.']);
+    }
+
     if ($action === 'register' && $method === 'POST') {
         $body = pc_body();
         $phone = pc_normalize_auth_phone((string)($body['phone'] ?? ''));
@@ -995,7 +1047,14 @@ function pc_medipoly_schema_ready(PDO $db): bool
     return count($indexes) > 0;
 }
 
-function pc_medipoly_booking_result(array $config, string $appointmentId, string $patientName, string $phone, DateTimeImmutable $localAppointment): array
+function pc_medipoly_booking_result(
+    array $config,
+    string $appointmentId,
+    string $patientName,
+    string $phone,
+    DateTimeImmutable $localAppointment,
+    string $clinicName
+): array
 {
     $endpoint = trim((string)($config['medipoly_api_url'] ?? ''));
     $doctorName = trim((string)($config['medipoly_doctor_name'] ?? ''));
@@ -1010,7 +1069,7 @@ function pc_medipoly_booking_result(array $config, string $appointmentId, string
         return $failed('The external booking provider is not configured. Please contact the clinic.');
     }
     if (!function_exists('curl_init')) {
-        error_log('Vatsalya external booking failed: PHP cURL is unavailable.');
+        error_log('External clinic booking failed: PHP cURL is unavailable.');
         return $failed('The external booking connection is unavailable. Please contact the clinic to verify your appointment.');
     }
     try {
@@ -1021,7 +1080,7 @@ function pc_medipoly_booking_result(array $config, string $appointmentId, string
             'appointment_date' => $localAppointment->format('Y-m-d'),
             'appointment_time' => $localAppointment->format('g:i A'),
             'priority' => 'Normal',
-            'remarks' => 'Booked via Vatsalya Mother and Child Care Clinic. Reference: ' . $appointmentId,
+            'remarks' => 'Booked via ' . $clinicName . '. Reference: ' . $appointmentId,
             'callback_url' => pc_medipoly_callback_url($config),
         ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         $request = curl_init($endpoint);
@@ -1050,8 +1109,8 @@ function pc_medipoly_booking_result(array $config, string $appointmentId, string
         $httpStatus = (int)curl_getinfo($request, CURLINFO_HTTP_CODE);
         curl_close($request);
         if (!is_string($responseBody)) {
-            error_log('Vatsalya external booking transport failed: ' . $curlError);
-            return $failed('The external booking server could not be reached. Your Vatsalya Clinic appointment is saved; please contact the clinic to verify the external booking.');
+            error_log('External clinic booking transport failed: ' . $curlError);
+            return $failed('The external booking server could not be reached. Your appointment is saved; please contact the clinic to verify the external booking.');
         }
         $response = json_decode($responseBody, true);
         if ($httpStatus < 200 || $httpStatus >= 300 || !is_array($response)) {
@@ -1091,8 +1150,8 @@ function pc_medipoly_booking_result(array $config, string $appointmentId, string
             ),
         ];
     } catch (Throwable $error) {
-        error_log('Vatsalya external booking failed: ' . $error->getMessage());
-        return $failed('The external booking connection failed. Your Vatsalya Clinic appointment is saved; please contact the clinic to verify the external booking.');
+        error_log('External clinic booking failed: ' . $error->getMessage());
+        return $failed('The external booking connection failed. Your appointment is saved; please contact the clinic to verify the external booking.');
     }
 }
 
@@ -1364,7 +1423,8 @@ function pc_book_appointment(PDO $db, ?array $user, array $config, array $body):
                     $appointmentId,
                     $name,
                     $verifiedPhone ?? '',
-                    $local
+                    $local,
+                    (string)$clinic['name']
                 );
                 $db->prepare(
                     'UPDATE appointments
@@ -2070,11 +2130,16 @@ function pc_sign_url(string $attachmentId, int $expires, array $config): string
         . '&expires=' . $expires . '&signature=' . $signature;
 }
 
-function pc_upload_attachment(PDO $db, array $user, string $recordId, array $config): never
+function pc_upload_attachment(PDO $db, array $user, string $recordId, array $config, ?array $tenant = null): never
 {
-    pc_staff($user);
-    $record = $db->prepare('SELECT id, patient_id FROM patient_records WHERE id = ?');
-    $record->execute([$recordId]);
+    if ($tenant === null) {
+        pc_staff($user);
+        $record = $db->prepare('SELECT id, patient_id FROM patient_records WHERE id = ?');
+        $record->execute([$recordId]);
+    } else {
+        $record = $db->prepare('SELECT id, patient_id FROM patient_records WHERE id = ? AND tenant_id = ?');
+        $record->execute([$recordId, $tenant['id']]);
+    }
     $recordRow = $record->fetch();
     if (!$recordRow) {
         throw new ApiError('The patient visit could not be found.', 404);
@@ -2118,13 +2183,24 @@ function pc_upload_attachment(PDO $db, array $user, string $recordId, array $con
     $name = basename((string)($upload['name'] ?? 'clinical-report'));
     $name = mb_substr(preg_replace('/[^a-zA-Z0-9._ -]/', '_', $name) ?: 'clinical-report', 0, 255);
     try {
-        $db->prepare(
-            'INSERT INTO record_attachments (id, record_id, patient_id, created_by, object_path, file_name, mime_type)
-             VALUES (?, ?, ?, ?, ?, ?, ?)'
-        )->execute([$attachmentId, $recordId, $recordRow['patient_id'], $user['user_id'], $objectPath, $name, $mime]);
+        if ($tenant === null) {
+            $db->prepare(
+                'INSERT INTO record_attachments (id, record_id, patient_id, created_by, object_path, file_name, mime_type)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)'
+            )->execute([$attachmentId, $recordId, $recordRow['patient_id'], $user['user_id'], $objectPath, $name, $mime]);
+        } else {
+            $db->prepare(
+                'INSERT INTO record_attachments
+                 (tenant_id, id, record_id, patient_id, created_by, object_path, file_name, mime_type)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+            )->execute([
+                $tenant['id'], $attachmentId, $recordId, $recordRow['patient_id'],
+                $user['user_id'], $objectPath, $name, $mime,
+            ]);
+        }
     } catch (Throwable $error) {
         if (is_file($destination) && !unlink($destination)) {
-            error_log('Vatsalya orphan attachment cleanup failed: ' . $objectPath);
+            error_log('Clinic orphan attachment cleanup failed: ' . $objectPath);
         }
         throw $error;
     }
@@ -2208,6 +2284,8 @@ function pc_handle_reminders(PDO $db, array $config): never
     $failed = 0;
     foreach ($reminders as $reminder) {
         $clinic = htmlspecialchars($reminder['clinic_name'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $clinicName = preg_replace('/[\r\n<>]/', '', (string)$reminder['clinic_name']) ?: 'Clinic';
+        $escapedClinicName = htmlspecialchars($clinicName, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         $address = htmlspecialchars($reminder['address'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         $phone = htmlspecialchars($reminder['phone'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         $mapUrl = htmlspecialchars($reminder['map_url'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
@@ -2224,11 +2302,11 @@ function pc_handle_reminders(PDO $db, array $config): never
                 'Content-Type: application/json',
             ],
             CURLOPT_POSTFIELDS => json_encode([
-                'from' => 'Vatsalya Mother and Child Care Clinic <' . $emailConfig['from_address'] . '>',
+                'from' => $clinicName . ' <' . $emailConfig['from_address'] . '>',
                 'to' => [$reminder['email']],
-                'subject' => 'Your upcoming appointment · Vatsalya Clinic',
-                'text' => "A reminder for your appointment at Vatsalya Mother and Child Care Clinic on {$when} at {$clinic}, {$address}. For changes, contact the clinic at {$phone}. This is an automated no-reply email.",
-                'html' => "<div style=\"font-family:Arial,sans-serif;max-width:560px;margin:0 auto;color:#183b3a\"><h1>A little reminder for your visit.</h1><p>Your appointment at Vatsalya Mother and Child Care Clinic is on <strong>{$escapedWhen}</strong>.</p><p><strong>{$clinic}</strong><br>{$address}</p><p><a href=\"tel:{$phone}\">Contact the clinic</a> · <a href=\"{$mapUrl}\">View location</a></p><p>This is an automated no-reply reminder. No clinical information is included.</p></div>",
+                'subject' => 'Your upcoming appointment · ' . $clinicName,
+                'text' => "A reminder for your appointment at {$clinicName} on {$when} at {$clinic}, {$address}. For changes, contact the clinic at {$phone}. This is an automated no-reply email.",
+                'html' => "<div style=\"font-family:Arial,sans-serif;max-width:560px;margin:0 auto;color:#183b3a\"><h1>A little reminder for your visit.</h1><p>Your appointment at {$escapedClinicName} is on <strong>{$escapedWhen}</strong>.</p><p><strong>{$clinic}</strong><br>{$address}</p><p><a href=\"tel:{$phone}\">Contact the clinic</a> · <a href=\"{$mapUrl}\">View location</a></p><p>This is an automated no-reply reminder. No clinical information is included.</p></div>",
             ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
         ]);
         $response = curl_exec($curl);
@@ -2250,7 +2328,7 @@ function pc_handle_reminders(PDO $db, array $config): never
                 "UPDATE appointment_email_reminders SET status=IF(attempt_count >= 5, 'failed', 'pending'),
                  processing_started_at=NULL, last_error=? WHERE id=? AND status='processing'"
             )->execute([mb_substr($deliveryError, 0, 1000), $reminder['reminder_id']]);
-            error_log('Vatsalya reminder delivery failed: ' . $deliveryError);
+            error_log('Clinic reminder delivery failed: ' . $deliveryError);
             $failed++;
         }
     }
@@ -2262,8 +2340,8 @@ function pc_route(PDO $db, array $config): never
     $action = (string)($_GET['action'] ?? '');
     $method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
     pc_mt_route($db, $config, $action, $method);
-    $publicActions = ['health', 'register', 'login', 'me', 'logout', 'tenant-context'];
-    if (!in_array($action, $publicActions, true) && !pc_legacy_action_enabled($action, $config)) {
+    $enabledActions = ['health', 'register', 'login', 'me', 'logout', 'tenant-context', 'change-password'];
+    if (!in_array($action, $enabledActions, true) && !pc_legacy_action_enabled($action, $config)) {
         throw new ApiError(
             'This legacy API action is disabled until it has tenant-scoped data access, permission checks, and audit coverage.',
             503,
@@ -2285,7 +2363,7 @@ function pc_route(PDO $db, array $config): never
             trim((string)($_GET['date'] ?? ''))
         );
     }
-    if (in_array($action, ['register', 'login', 'me', 'logout'], true)) {
+    if (in_array($action, ['register', 'login', 'me', 'logout', 'change-password'], true)) {
         pc_auth($db, $config, $action, $method);
     }
     if ($action === 'attachment' && $method === 'GET') {
@@ -3310,6 +3388,6 @@ try {
 } catch (ApiError $error) {
     pc_json(['error' => $error->getMessage()], $error->status);
 } catch (Throwable $error) {
-    error_log('Vatsalya API failure: ' . $error->getMessage());
+    error_log('Clinic API failure: ' . $error->getMessage());
     pc_json(['error' => 'The server could not complete this request. Please try again or contact the administrator.'], 500);
 }

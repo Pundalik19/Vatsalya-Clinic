@@ -4,13 +4,17 @@ import { useAuth, type TenantMembership } from '@/auth/AuthProvider';
 import { StaffArea } from '@/components/StaffArea';
 import { AppButton, Card, Field, Notice } from '@/components/ui';
 import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from '@/lib/api';
+import { clinicBrand, type ClinicSpecialty } from '@/constants/clinic-brand';
 import { theme } from '@/constants/theme';
 
+type DoctorSpecialty = ClinicSpecialty | 'both';
 type Member = {
+  id: number | string;
   user_id: string;
   full_name: string | null;
   phone: string;
   role: TenantMembership['role'];
+  clinical_specialty: DoctorSpecialty | null;
   is_active: number | boolean;
 };
 type Domain = {
@@ -26,7 +30,35 @@ type PermissionResponse = {
   overrides: { permission_code: string; is_allowed: number | boolean }[];
 };
 
+const permissionGroups = [
+  { code: 'appointments', label: 'Appointments' },
+  { code: 'patients', label: 'Patients' },
+  { code: 'visits', label: 'Clinical visits' },
+  { code: 'prescriptions', label: 'Prescriptions' },
+  { code: 'revenue', label: 'Revenue & payments' },
+  { code: 'expenses', label: 'Expenses' },
+  { code: 'seminars', label: 'Seminars' },
+  { code: 'clinics', label: 'Clinic details' },
+  { code: 'audit', label: 'Activity log' },
+] as const;
+const permissionActions = [
+  { code: 'view', label: 'View' },
+  { code: 'create', label: 'Add' },
+  { code: 'update', label: 'Edit' },
+  { code: 'delete', label: 'Delete' },
+] as const;
+
 const staffRoles: Member['role'][] = ['admin', 'doctor', 'receptionist', 'custom'];
+const doctorSpecialtyOptions: { value: DoctorSpecialty; label: string }[] = [
+  ...clinicBrand.appointmentSpecialties.map(({ value, label }) => ({ value, label })),
+  ...(clinicBrand.id === 'vatsalya' ? [{ value: 'both' as const, label: 'Both' }] : []),
+];
+const roleDescriptions: Partial<Record<Member['role'], string>> = {
+  admin: 'Full access to every clinic feature. Use this role only for trusted clinic administrators.',
+  doctor: 'Clinical visits, patient records and appointments. Financial and other access can be adjusted with Rights.',
+  receptionist: 'Appointments and basic patient registration by default. Clinical notes, revenue and expenses stay restricted unless an administrator changes Rights.',
+  custom: 'No feature access by default. Add only the modules and actions this staff member needs with Rights.',
+};
 
 export default function ClinicTeamScreen() {
   const { activeTenant } = useAuth();
@@ -34,9 +66,14 @@ export default function ClinicTeamScreen() {
   const [domains, setDomains] = useState<Domain[]>([]);
   const [permissions, setPermissions] = useState<Record<string, boolean>>({});
   const [permissionNames, setPermissionNames] = useState<string[]>([]);
+  const [permissionRole, setPermissionRole] = useState<string | null>(null);
   const [selectedMember, setSelectedMember] = useState<Member | null>(null);
   const [phone, setPhone] = useState('');
+  const [accountMode, setAccountMode] = useState<'new' | 'existing'>('new');
+  const [fullName, setFullName] = useState('');
+  const [initialPassword, setInitialPassword] = useState('');
   const [role, setRole] = useState<Member['role']>('receptionist');
+  const [doctorSpecialty, setDoctorSpecialty] = useState<DoctorSpecialty | null>(null);
   const [hostname, setHostname] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -71,18 +108,55 @@ export default function ClinicTeamScreen() {
   }, [loadTeam]);
 
   const addMember = async () => {
+    if (accountMode === 'new' && !fullName.trim()) {
+      setError('Enter the new staff member’s full name.');
+      return;
+    }
+    if (accountMode === 'new' && Array.from(initialPassword).length < 10) {
+      setError('Set an initial password with at least 10 characters.');
+      return;
+    }
+    if (role === 'doctor' && !doctorSpecialty) {
+      setError(`Assign this doctor to ${clinicBrand.appointmentSpecialties.map((item) => item.label.toLowerCase()).join(' or ')} before adding them.`);
+      return;
+    }
     setSaving(true);
     setError(null);
     setNotice(null);
     try {
-      await apiPost('tenant-members', { phone: phone.replace(/\D/g, ''), role });
+      const { created_account: createdAccount } = await apiPost<{ created_account: boolean }>('tenant-members', {
+        phone: phone.replace(/\D/g, ''),
+        role,
+        clinical_specialty: role === 'doctor' ? doctorSpecialty : null,
+        ...(accountMode === 'new' ? { full_name: fullName.trim(), password: initialPassword } : {}),
+      });
       setPhone('');
-      setNotice('Staff access saved. They can sign in to this clinic workspace now.');
+      setFullName('');
+      setInitialPassword('');
+      setDoctorSpecialty(null);
+      setNotice(createdAccount
+        ? 'Staff account created and clinic access granted. Share the temporary password securely.'
+        : 'Existing account added to this clinic workspace.');
       await loadTeam();
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Could not add this staff member.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const updateDoctorSpecialty = async (member: Member, specialty: DoctorSpecialty) => {
+    setError(null);
+    setNotice(null);
+    try {
+      await apiPatch('tenant-member-specialty', {
+        user_id: member.user_id,
+        clinical_specialty: specialty,
+      });
+      setNotice(`Appointment specialty updated for ${member.full_name || member.phone}.`);
+      await loadTeam();
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Could not update this doctor specialty.');
     }
   };
 
@@ -113,6 +187,7 @@ export default function ClinicTeamScreen() {
       const response = await apiGet<PermissionResponse>('tenant-member-permissions', { user_id: member.user_id });
       const next = Object.fromEntries(response.permissions.map((permission) => [permission, response.defaults.includes(permission)]));
       for (const override of response.overrides) next[override.permission_code] = Boolean(Number(override.is_allowed));
+      setPermissionRole(response.role);
       setPermissionNames(response.permissions);
       setPermissions(next);
     } catch (requestError) {
@@ -129,6 +204,7 @@ export default function ClinicTeamScreen() {
       await apiPut('tenant-member-permissions', { permissions }, { user_id: selectedMember.user_id });
       setNotice(`Permissions updated for ${selectedMember.full_name || selectedMember.phone}.`);
       setSelectedMember(null);
+      setPermissionRole(null);
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Could not save permissions.');
     } finally {
@@ -181,25 +257,72 @@ export default function ClinicTeamScreen() {
   );
 
   return (
-    <StaffArea active="Staff & domains" title="Staff & domains">
+    <StaffArea active="Staff & access" title="Staff & access">
       <View style={styles.content}>
         {error ? <Notice tone="error">{error}</Notice> : null}
         {notice ? <Notice tone="success">{notice}</Notice> : null}
 
         {isAdmin ? (
           <Card>
-            <Text style={styles.sectionTitle}>Invite clinic staff</Text>
-            <Text style={styles.copy}>Staff must create an account with their mobile number before you can add them here.</Text>
+            <Text style={styles.sectionTitle}>Create or add clinic staff</Text>
+            <Text style={styles.copy}>New staff accounts are created privately here and receive only the clinic role and feature access you assign.</Text>
+            <View style={styles.roles}>
+              {([
+                ['new', 'Create new account'],
+                ['existing', 'Add existing account'],
+              ] as const).map(([value, label]) => (
+                <Pressable
+                  key={value}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: accountMode === value }}
+                  onPress={() => setAccountMode(value)}
+                  style={[styles.roleChip, accountMode === value && styles.roleChipSelected]}
+                >
+                  <Text style={[styles.roleText, accountMode === value && styles.roleTextSelected]}>{label}</Text>
+                </Pressable>
+              ))}
+            </View>
+            {accountMode === 'new' ? (
+              <>
+                <Field label="Staff full name" placeholder="Enter their full name" value={fullName} onChangeText={setFullName} autoCapitalize="words" maxLength={120} />
+                <Field
+                  label="Temporary password"
+                  placeholder="At least 10 characters"
+                  value={initialPassword}
+                  onChangeText={setInitialPassword}
+                  hint="Share this password privately. Staff can change it after signing in."
+                  secureTextEntry
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  maxLength={72}
+                />
+              </>
+            ) : null}
             <Field label="Staff mobile number" placeholder="98765 43210" value={phone} onChangeText={(value) => setPhone(value.replace(/\D/g, '').slice(0, 10))} keyboardType="phone-pad" maxLength={10} />
             <Text style={styles.label}>Clinic role</Text>
             <View style={styles.roles}>
               {staffRoles.map((item) => (
-                <Pressable key={item} onPress={() => setRole(item)} style={[styles.roleChip, role === item && styles.roleChipSelected]}>
+                <Pressable key={item} accessibilityRole="button" accessibilityState={{ selected: role === item }} onPress={() => { setRole(item); if (item !== 'doctor') setDoctorSpecialty(null); }} style={[styles.roleChip, role === item && styles.roleChipSelected]}>
                   <Text style={[styles.roleText, role === item && styles.roleTextSelected]}>{item}</Text>
                 </Pressable>
               ))}
             </View>
-            <AppButton onPress={() => void addMember()} disabled={saving || phone.length !== 10}>{saving ? 'Adding…' : 'Add staff member'}</AppButton>
+            {role === 'doctor' ? (
+              <>
+                <Text style={styles.label}>Appointment specialty</Text>
+                <View style={styles.roles}>
+                  {doctorSpecialtyOptions.map(({ value, label }) => (
+                    <Pressable key={value} accessibilityRole="button" accessibilityState={{ selected: doctorSpecialty === value }} onPress={() => setDoctorSpecialty(value)} style={[styles.roleChip, doctorSpecialty === value && styles.roleChipSelected]}>
+                      <Text style={[styles.roleText, doctorSpecialty === value && styles.roleTextSelected]}>{label}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+              </>
+            ) : null}
+            {roleDescriptions[role] ? <Text style={styles.roleDescription}>{roleDescriptions[role]}</Text> : null}
+            <AppButton onPress={() => void addMember()} disabled={saving || phone.length !== 10 || (accountMode === 'new' && (!fullName.trim() || Array.from(initialPassword).length < 10)) || (role === 'doctor' && !doctorSpecialty)}>
+              {saving ? 'Saving…' : accountMode === 'new' ? 'Create account & grant access' : 'Add existing account'}
+            </AppButton>
           </Card>
         ) : null}
 
@@ -213,11 +336,35 @@ export default function ClinicTeamScreen() {
               <View key={member.user_id} style={styles.memberRow}>
                 <View style={styles.memberInfo}>
                   <Text style={styles.memberName}>{member.full_name || member.phone}</Text>
-                  <Text style={styles.copy}>{member.phone} · {member.role}{active ? '' : ' · inactive'}</Text>
+                  <Text style={styles.copy}>ID {member.id} · {member.phone} · {member.role}{active ? '' : ' · inactive'}</Text>
+                  {member.role === 'doctor' ? (
+                    <>
+                      <Text style={styles.copy}>
+                        Appointment specialty · {member.clinical_specialty === 'both'
+                          ? 'Both sections'
+                          : clinicBrand.appointmentSpecialties.find(({ value }) => value === member.clinical_specialty)?.label ?? 'Not assigned'}
+                      </Text>
+                      {isAdmin && active ? (
+                        <View style={styles.specialtyChoices}>
+                          {doctorSpecialtyOptions.map(({ value, label }) => (
+                            <Pressable
+                              key={value}
+                              accessibilityRole="button"
+                              accessibilityState={{ selected: member.clinical_specialty === value }}
+                              onPress={() => void updateDoctorSpecialty(member, value)}
+                              style={[styles.specialtyChoice, member.clinical_specialty === value && styles.specialtyChoiceActive]}
+                            >
+                              <Text style={[styles.specialtyChoiceText, member.clinical_specialty === value && styles.specialtyChoiceTextActive]}>{label}</Text>
+                            </Pressable>
+                          ))}
+                        </View>
+                      ) : null}
+                    </>
+                  ) : null}
                 </View>
                 {isAdmin && member.role !== 'owner' ? (
                   <View style={styles.memberActions}>
-                    <Pressable onPress={() => void editPermissions(member)}><Text style={styles.action}>Rights</Text></Pressable>
+                    {member.role !== 'admin' ? <Pressable onPress={() => void editPermissions(member)}><Text style={styles.action}>Rights</Text></Pressable> : null}
                     <Pressable onPress={() => toggleMember(member)}><Text style={styles.actionDanger}>{active ? 'Disable' : 'Enable'}</Text></Pressable>
                   </View>
                 ) : null}
@@ -228,24 +375,50 @@ export default function ClinicTeamScreen() {
 
         {selectedMember ? (
           <Card>
-            <Text style={styles.sectionTitle}>Module rights: {selectedMember.full_name || selectedMember.phone}</Text>
-            <Text style={styles.copy}>Turn each action on or off for this staff member. A disabled action is denied by the API.</Text>
-            {permissionNames.map((permission) => (
-              <Pressable
-                key={permission}
-                accessibilityRole="checkbox"
-                accessibilityState={{ checked: Boolean(permissions[permission]) }}
-                onPress={() => setPermissions((current) => ({ ...current, [permission]: !current[permission] }))}
-                style={styles.permissionRow}
-              >
-                <View style={[styles.checkbox, permissions[permission] && styles.checkboxChecked]}>
-                  {permissions[permission] ? <Text style={styles.checkmark}>✓</Text> : null}
+            <View style={styles.permissionsHeading}>
+              <View style={styles.permissionsHeadingCopy}>
+                <Text style={styles.sectionTitle}>Access rights</Text>
+                <Text style={styles.copy}>{selectedMember.full_name || selectedMember.phone} · {permissionRole ?? selectedMember.role}</Text>
+              </View>
+              <View style={styles.permissionCount}>
+                <Text style={styles.permissionCountValue}>{Object.values(permissions).filter(Boolean).length}/{permissionNames.length}</Text>
+                <Text style={styles.permissionCountLabel}>ALLOWED</Text>
+              </View>
+            </View>
+            <Text style={styles.copy}>Choose exactly what this team member can view, add, edit or delete. The API also enforces every permission.</Text>
+            {permissionGroups.map((group) => {
+              const groupPermissions = permissionNames.filter((permission) => permission.startsWith(`${group.code}.`));
+              if (!groupPermissions.length) return null;
+              return (
+                <View key={group.code} style={styles.permissionGroup}>
+                  <Text style={styles.permissionGroupTitle}>{group.label}</Text>
+                  <View style={styles.permissionActions}>
+                    {permissionActions.map((action) => {
+                      const permission = `${group.code}.${action.code}`;
+                      if (!groupPermissions.includes(permission)) return null;
+                      const checked = Boolean(permissions[permission]);
+                      return (
+                        <Pressable
+                          key={permission}
+                          accessibilityRole="checkbox"
+                          accessibilityLabel={`${action.label} ${group.label}`}
+                          accessibilityState={{ checked }}
+                          onPress={() => setPermissions((current) => ({ ...current, [permission]: !current[permission] }))}
+                          style={[styles.permissionToggle, checked && styles.permissionToggleChecked]}
+                        >
+                          <View style={[styles.checkbox, checked && styles.checkboxChecked]}>
+                            {checked ? <Text style={styles.checkmark}>✓</Text> : null}
+                          </View>
+                          <Text style={[styles.permissionToggleText, checked && styles.permissionToggleTextChecked]}>{action.label}</Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
                 </View>
-                <Text style={styles.permissionText}>{permission.replace('.', ' · ')}</Text>
-              </Pressable>
-            ))}
+              );
+            })}
             <View style={styles.buttonRow}>
-              <AppButton variant="outline" onPress={() => setSelectedMember(null)}>Cancel</AppButton>
+              <AppButton variant="outline" onPress={() => { setSelectedMember(null); setPermissionRole(null); }}>Cancel</AppButton>
               <AppButton onPress={() => void savePermissions()} disabled={saving}>{saving ? 'Saving…' : 'Save rights'}</AppButton>
             </View>
           </Card>
@@ -264,7 +437,7 @@ export default function ClinicTeamScreen() {
                   <Text style={styles.copy}>{Boolean(Number(domain.is_verified)) ? 'Verified' : 'Waiting for DNS verification'}</Text>
                   {!Boolean(Number(domain.is_verified)) ? (
                     <Text selectable style={styles.dnsText}>
-                      TXT _vatsalya-clinic-verification.{domain.hostname} = {domain.verification_token}
+                      TXT _{clinicBrand.tenantSlug}-clinic-verification.{domain.hostname} = {domain.verification_token}
                     </Text>
                   ) : null}
                 </View>
@@ -281,7 +454,7 @@ export default function ClinicTeamScreen() {
 
 const styles = StyleSheet.create({
   content: { gap: 14, paddingBottom: 24 },
-  sectionTitle: { color: theme.color.ink, fontSize: 18, fontWeight: '700', marginBottom: 7 },
+  sectionTitle: { color: theme.color.ink, fontSize: 18, fontWeight: '700', marginBottom: 4 },
   copy: { color: theme.color.muted, fontSize: 13, lineHeight: 19 },
   label: { color: theme.color.ink, fontWeight: '700', fontSize: 14, marginBottom: 8 },
   roles: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 18 },
@@ -289,17 +462,33 @@ const styles = StyleSheet.create({
   roleChipSelected: { backgroundColor: theme.color.mint, borderColor: theme.color.green },
   roleText: { color: theme.color.muted, fontSize: 13, textTransform: 'capitalize' },
   roleTextSelected: { color: theme.color.green, fontWeight: '700' },
+  roleDescription: { color: theme.color.muted, fontSize: 12, lineHeight: 18, marginTop: -8, marginBottom: 14 },
   memberRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 13, borderTopWidth: 1, borderTopColor: theme.color.line },
   memberInfo: { flex: 1, gap: 3 },
+  specialtyChoices: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 6 },
+  specialtyChoice: { borderWidth: 1, borderColor: theme.color.line, borderRadius: 16, paddingHorizontal: 9, paddingVertical: 6 },
+  specialtyChoiceActive: { backgroundColor: theme.color.ink, borderColor: theme.color.ink },
+  specialtyChoiceText: { color: theme.color.inkSoft, fontSize: 10, fontWeight: '700' },
+  specialtyChoiceTextActive: { color: theme.color.white },
   memberName: { color: theme.color.ink, fontSize: 14, fontWeight: '700' },
   memberActions: { flexDirection: 'row', gap: 12, alignItems: 'center' },
   action: { color: theme.color.green, fontSize: 13, fontWeight: '700', paddingVertical: 8 },
   actionDanger: { color: theme.color.danger, fontSize: 13, fontWeight: '700', paddingVertical: 8 },
-  permissionRow: { minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 10, borderTopWidth: 1, borderTopColor: theme.color.line },
+  permissionsHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 10 },
+  permissionsHeadingCopy: { flex: 1 },
+  permissionCount: { minWidth: 70, alignItems: 'center', paddingHorizontal: 10, paddingVertical: 7, borderRadius: 12, backgroundColor: theme.color.mint },
+  permissionCountValue: { color: theme.color.ink, fontSize: 14, fontWeight: '800' },
+  permissionCountLabel: { color: theme.color.muted, fontSize: 8, fontWeight: '800', letterSpacing: 0.8, marginTop: 2 },
+  permissionGroup: { gap: 8, paddingVertical: 12, borderTopWidth: 1, borderTopColor: theme.color.line },
+  permissionGroupTitle: { color: theme.color.ink, fontSize: 13, fontWeight: '800' },
+  permissionActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 7 },
+  permissionToggle: { flexGrow: 1, flexBasis: 105, minHeight: 40, flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 9, borderRadius: 11, backgroundColor: theme.color.paper, borderWidth: 1, borderColor: theme.color.line },
+  permissionToggleChecked: { backgroundColor: theme.color.mint, borderColor: theme.color.mintDark },
+  permissionToggleText: { color: theme.color.muted, fontSize: 11, fontWeight: '700' },
+  permissionToggleTextChecked: { color: theme.color.green },
   checkbox: { width: 22, height: 22, borderWidth: 1, borderColor: theme.color.line, borderRadius: 6, alignItems: 'center', justifyContent: 'center' },
   checkboxChecked: { backgroundColor: theme.color.green, borderColor: theme.color.green },
   checkmark: { color: theme.color.white, fontWeight: '800', fontSize: 15 },
-  permissionText: { color: theme.color.ink, fontSize: 13, textTransform: 'capitalize' },
   buttonRow: { flexDirection: 'row', justifyContent: 'flex-end', gap: 10, marginTop: 16 },
   domainRow: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 11, borderTopWidth: 1, borderTopColor: theme.color.line },
   dnsText: { color: theme.color.muted, fontSize: 11, lineHeight: 16, marginTop: 3 },

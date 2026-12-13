@@ -22,7 +22,7 @@ const categories = ['Rent', 'Supplies', 'Staff', 'Travel', 'Utilities', 'Equipme
 
 export default function ExpensesScreen() {
   const { width } = useWindowDimensions();
-  const compact = width < 760;
+  const compact = width < 620;
   const [category, setCategory] = useState(categories[0]);
   const [description, setDescription] = useState('');
   const [amount, setAmount] = useState('');

@@ -1,9 +1,6 @@
-export const appointmentServices = [
-  { value: 'OPD', label: 'OPD' },
-  { value: 'ENDOSCOPY', label: 'Endoscopy' },
-  { value: 'MINOR_S1', label: 'Procedures' },
-  { value: 'MAJOR_S2', label: 'Surgeries' },
-] as const;
+import { clinicBrand } from '@/constants/clinic-brand';
+
+export const appointmentServices = clinicBrand.appointmentServices;
 
 export type AppointmentService = (typeof appointmentServices)[number]['value'];
 

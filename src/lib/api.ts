@@ -1,9 +1,10 @@
 import { Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
+import { clinicBrand } from '@/constants/clinic-brand';
 
 const apiBaseUrl = process.env.EXPO_PUBLIC_API_URL?.trim().replace(/\/+$/, '') ?? '';
-const tokenKey = 'vatsalya-clinic-access-token';
-const activeTenantKey = 'vatsalya-clinic-active-tenant';
+const tokenKey = `${clinicBrand.id}-clinic-access-token`;
+const activeTenantKey = `${clinicBrand.id}-clinic-active-tenant`;
 let accessToken: string | null | undefined;
 let activeTenantId: string | null | undefined;
 let toastHandler: ((message: string, tone: 'success' | 'error') => void) | null = null;
@@ -22,6 +23,7 @@ export class ApiError extends Error {
 }
 
 export type ApiProfile = {
+  id: number | string;
   user_id: string;
   full_name: string | null;
   phone: string;
@@ -72,7 +74,7 @@ export async function saveAccessToken(token: string | null) {
 
 function requestUrl(action: string, params?: Record<string, string | number | boolean | undefined>) {
   if (!apiBaseUrl) {
-    throw new Error('Vatsalya API URL is not configured. Set EXPO_PUBLIC_API_URL in your app environment.');
+    throw new Error(`${clinicBrand.appName} API URL is not configured. Set EXPO_PUBLIC_API_URL in your app environment.`);
   }
   const url = new URL(apiBaseUrl);
   url.searchParams.set('action', action);

@@ -4,14 +4,15 @@ import { ArrowLeft, CheckCircle2, Pencil, Printer, Save, X } from 'lucide-react-
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import type Svg from 'react-native-svg';
-import { useAuth } from '@/auth/AuthProvider';
 import { StaffArea } from '@/components/StaffArea';
 import { AppButton, Card, Field, Notice } from '@/components/ui';
 import { DateTimeField } from '@/components/DateTimeField';
+import { clinicBrand } from '@/constants/clinic-brand';
 import { theme } from '@/constants/theme';
 import { amountInIndianWords } from '@/lib/currency';
-import { formatDateDisplay, formatDateTimeDisplay, goaDateInput, goaNoonIso } from '@/lib/dates';
-import { apiGet, apiPost } from '@/lib/api';
+import { formatDateDisplay, formatDateTimeDisplay, goaDateInput, goaDateTimeStorage } from '@/lib/dates';
+import { apiGet, apiPatch } from '@/lib/api';
+import type { ClinicDashboard } from '@/lib/tenant-access';
 import { printHtmlDocument } from '@/lib/print-document';
 
 type Invoice = {
@@ -47,6 +48,14 @@ function invoiceHtml(invoice: Invoice, qrDataUri: string, generatedAt: Date) {
   const clinic = escapeHtml(invoice.clinics?.name ?? 'Clinic');
   const address = escapeHtml(invoice.clinics?.address ?? '');
   const phone = escapeHtml(invoice.clinics?.phone ?? '');
+  const practiceName = escapeHtml(clinicBrand.tenantName);
+  const doctorName = escapeHtml(clinicBrand.doctorName);
+  const doctorCredentials = escapeHtml([
+    clinicBrand.doctorRole,
+    ...clinicBrand.credentials,
+    clinicBrand.registration,
+  ].filter(Boolean).join(' · '));
+  const tagline = escapeHtml(clinicBrand.serviceHeadline);
   const invoiceNumber = escapeHtml(invoice.invoice_number);
   const description = escapeHtml(invoice.description);
   const patientCode = escapeHtml(invoice.patients?.patient_code ?? '');
@@ -98,7 +107,7 @@ function invoiceHtml(invoice: Invoice, qrDataUri: string, generatedAt: Date) {
     @media print{body{padding:0;background:#fff}.sheet{max-width:none;min-height:297mm;box-shadow:none}.content{padding:25px 32px}.top{padding:27px 32px 23px}.footer{margin-top:28px}}
     @media(max-width:560px){body{padding:0}.sheet{min-height:100vh}.top,.content{padding-left:20px;padding-right:20px}.meta,.invoice-meta{grid-template-columns:1fr}h1{font-size:27px}}
   </style></head><body><main class="sheet">
-    <header class="top"><div><div class="brand">Vatsalya Mother and Child Care Clinic</div><div class="tagline">Thoughtful care for women, babies and families.</div><div class="doctor">Vatsalya Clinic</div><div class="qualification">Mapusa, Goa · +91 98344 60085</div></div>
+    <header class="top"><div><div class="brand">${practiceName}</div><div class="tagline">${tagline}</div><div class="doctor">${doctorName}</div><div class="qualification">${doctorCredentials}</div><div class="qualification">${address} · ${phone}</div></div>
     <div class="qr-card"><img src="${qrDataUri}" alt="Invoice QR code"><span>SECURE BILL ID</span></div></header>
     <div class="content"><div class="title-row"><div><div class="eyebrow">Patient billing</div><h1>Consultation bill</h1></div><div class="status">${status}</div></div><div class="rule"></div>
     <div class="meta"><section class="meta-card"><div class="label">Prepared for</div><div class="value">${patient}</div><div class="small">Patient ID · ${patientCode}</div><div class="small">${escapeHtml(invoice.patients?.phone ?? '')}</div></section>
@@ -112,7 +121,6 @@ function invoiceHtml(invoice: Invoice, qrDataUri: string, generatedAt: Date) {
 
 export default function BillScreen() {
   const { recordId } = useLocalSearchParams<{ recordId: string }>();
-  const { profile } = useAuth();
   const [invoice, setInvoice] = useState<Invoice | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -130,24 +138,29 @@ export default function BillScreen() {
   const [paymentAmount, setPaymentAmount] = useState('');
   const [paymentDate, setPaymentDate] = useState(goaDateInput());
   const [paymentMode, setPaymentMode] = useState<'cash' | 'online'>('cash');
+  const [canUpdateRevenue, setCanUpdateRevenue] = useState(false);
   const qrRef = useRef<Svg | null>(null);
 
   const loadInvoice = useCallback(async () => {
-    if (!recordId || (profile?.role !== 'doctor' && profile?.role !== 'admin')) {
+    if (!recordId) {
       setLoading(false);
       return;
     }
     setLoading(true);
     setError(null);
     try {
-      const { invoice } = await apiGet<{ invoice: Invoice }>('invoice', { id: recordId });
+      const [{ invoice }, dashboard] = await Promise.all([
+        apiGet<{ invoice: Invoice }>('mt-invoice', { id: recordId }),
+        apiGet<ClinicDashboard>('mt-dashboard'),
+      ]);
       setInvoice(invoice);
+      setCanUpdateRevenue(Boolean(dashboard.permissions?.revenue?.update));
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Could not load this bill.');
     } finally {
       setLoading(false);
     }
-  }, [profile?.role, recordId]);
+  }, [recordId]);
 
   useEffect(() => {
     const timer = setTimeout(() => { void loadInvoice(); }, 0);
@@ -179,20 +192,24 @@ export default function BillScreen() {
   const markPaid = async () => {
     if (!invoice) return;
     const amount = Number(paymentAmount);
-    const paidAt = goaNoonIso(paymentDate);
+    const paidAt = goaDateTimeStorage(paymentDate, '12:00 PM');
     if (!paymentAmount.trim() || !Number.isFinite(amount) || amount <= 0 || !paidAt) {
       setError('Enter a positive payment amount and valid payment date.');
+      return;
+    }
+    if (amount > Number(invoice.balance_amount)) {
+      setError('The payment cannot exceed the remaining balance.');
       return;
     }
     setBusy(true);
     setError(null);
     setMessage(null);
     try {
-      await apiPost('invoice-paid', {
-        amount,
-        payment_date: paidAt,
+      await apiPatch('mt-module', {
+        amount_paid: Number(invoice.amount_paid) + amount,
+        paid_at: paidAt,
         payment_mode: paymentMode,
-      }, { id: invoice.id });
+      }, { module: 'revenue', id: invoice.id });
     } catch (paymentError) {
       setBusy(false);
       setError(`Could not record payment: ${paymentError instanceof Error ? paymentError.message : 'server error'}`);
@@ -225,7 +242,7 @@ export default function BillScreen() {
     const discount = Number(editDiscount);
     const received = Number(editPaid);
     const balance = Number(editBalance);
-    const paidAt = received > 0 ? goaNoonIso(editPaymentDate) : null;
+    const paidAt = received > 0 ? goaDateTimeStorage(editPaymentDate, '12:00 PM') : null;
     if ([editGross, editDiscount, editPaid, editBalance].some((value) => !value.trim())
       || ![gross, discount, received].every((value) => Number.isFinite(value) && value >= 0)
       || !Number.isFinite(balance)
@@ -247,14 +264,14 @@ export default function BillScreen() {
     setError(null);
     setMessage(null);
     try {
-      await apiPost('invoice-update', {
+      await apiPatch('mt-module', {
         gross_amount: gross,
         discount_amount: discount,
         amount_paid: received,
         description: editDescription.trim(),
-        payment_date: paidAt,
+        paid_at: paidAt,
         payment_mode: received > 0 ? editPaymentMode : null,
-      }, { id: invoice.id });
+      }, { module: 'revenue', id: invoice.id });
       setEditing(false);
       setMessage('Bill updated. Net payable, received amount, balance, and payment status have been recalculated.');
       await loadInvoice();
@@ -335,18 +352,19 @@ export default function BillScreen() {
             <Card style={styles.invoice}>
               <View style={styles.invoiceHeader}>
                 <View>
-                  <Text style={styles.brand}>Vatsalya Clinic</Text>
-                  <Text style={styles.tagline}>Expert hands. Human care.</Text>
+                  <Text style={styles.brand}>{clinicBrand.appName}</Text>
+                  <Text style={styles.tagline}>{clinicBrand.serviceHeadline}</Text>
                 </View>
                 <View style={styles.doctorDetails}>
-                  <Text style={styles.doctorName}>Vatsalya Mother and Child Care Clinic</Text>
-                  <Text style={styles.doctorRole}>CONSULTANT SURGEON</Text>
-                  <Text style={styles.doctorRole}>MBBS · MS (SURG)</Text>
+                  <Text style={styles.doctorName}>{clinicBrand.doctorName}</Text>
+                  <Text style={styles.doctorRole}>{clinicBrand.doctorRole}</Text>
+                  {clinicBrand.credentials.map((credential) => <Text key={credential} style={styles.doctorRole}>{credential}</Text>)}
+                  {clinicBrand.registration ? <Text style={styles.doctorRole}>{clinicBrand.registration}</Text> : null}
                 </View>
                 <View style={styles.qr}>
                   <QRCode
                     getRef={(ref) => { qrRef.current = ref; }}
-                    value={`vatsalya:invoice:${invoice.invoice_number}`}
+                    value={`${clinicBrand.id}:invoice:${invoice.invoice_number}`}
                     size={68}
                     color={theme.color.ink}
                     backgroundColor={theme.color.white}
@@ -416,18 +434,18 @@ export default function BillScreen() {
               <AppButton onPress={() => void printOrShare()} disabled={busy} icon={<Printer size={16} color={theme.color.white} />}>
                 {busy ? 'Preparing…' : Platform.OS === 'web' ? 'Print / save as PDF' : 'Print / share PDF'}
               </AppButton>
-              {invoice.payment_status === 'pending' ? (
+              {canUpdateRevenue && invoice.payment_status === 'pending' ? (
                 <AppButton variant="outline" onPress={() => setSettlementOpen((open) => !open)} disabled={busy}>
-                  {settlementOpen ? 'Cancel payment entry' : 'Mark bill as paid'}
+                  {settlementOpen ? 'Cancel payment entry' : 'Record payment'}
                 </AppButton>
               ) : null}
-              {!editing ? (
+              {canUpdateRevenue && !editing ? (
                 <AppButton variant="outline" onPress={startEditing} disabled={busy} icon={<Pencil size={15} color={theme.color.ink} />}>
                   Edit bill
                 </AppButton>
               ) : null}
             </View>
-            {settlementOpen && invoice.payment_status === 'pending' ? (
+            {canUpdateRevenue && settlementOpen && invoice.payment_status === 'pending' ? (
               <Card style={styles.settlementCard}>
                 <Text style={styles.editTitle}>Record payment</Text>
                 <Field label="Amount received (INR)" value={paymentAmount} onChangeText={setPaymentAmount} placeholder="0.00" keyboardType="decimal-pad" />

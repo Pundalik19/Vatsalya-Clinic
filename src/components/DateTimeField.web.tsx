@@ -43,6 +43,7 @@ export function DateTimeField({ label, mode, value, onChangeText, placeholder, m
         {createElement('input', {
           type: mode,
           value: toInputValue(value, mode),
+          lang: mode === 'date' ? 'en-GB' : undefined,
           placeholder,
           min: mode === 'date' ? minimum : undefined,
           onChange: (event: { currentTarget: { value: string } }) => {

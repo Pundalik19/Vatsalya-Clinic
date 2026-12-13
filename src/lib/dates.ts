@@ -50,9 +50,34 @@ export function formatDateDisplay(value: string | Date | null | undefined) {
 
 export function formatDateTimeDisplay(value: string | Date | null | undefined) {
   if (!value) return '—';
-  const date = value instanceof Date ? value : new Date(value);
-  if (!Number.isFinite(date.getTime())) return '—';
-  return `${formatDateDisplay(date)} · ${formatTimeDisplay(date)}`;
+  const parts = formatGoaDateTimeParts(value);
+  return parts.date && parts.time ? `${parts.date} · ${parts.time}` : '—';
+}
+
+export function formatGoaDateTimeParts(value: string | Date | null | undefined) {
+  if (!value) return { date: '', time: '' };
+  let date: Date;
+  if (value instanceof Date) {
+    date = value;
+  } else {
+    const text = value.trim();
+    const databaseDateTime = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)$/.exec(text);
+    date = new Date(databaseDateTime ? `${databaseDateTime[1]}T${databaseDateTime[2]}Z` : text);
+  }
+  if (!Number.isFinite(date.getTime())) return { date: '', time: '' };
+  return { date: formatDateDisplay(date), time: formatTimeDisplay(date) };
+}
+
+export function goaDateTimeStorage(dateText: string, timeText: string) {
+  const date = goaDateIso(dateText);
+  const time = timeText.trim().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+  if (!date || !time) return null;
+  const inputHour = Number(time[1]);
+  const minute = Number(time[2]);
+  if (inputHour < 1 || inputHour > 12 || minute > 59) return null;
+  let hour = inputHour % 12;
+  if (time[3].toUpperCase() === 'PM') hour += 12;
+  return `${date} ${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
 }
 
 export function formatTimeDisplay(value: string | Date | null | undefined) {

@@ -1,21 +1,7 @@
+import { clinicBrand } from '@/constants/clinic-brand';
+
 export const theme = {
-  color: {
-    ink: '#24352F',
-    inkSoft: '#53645D',
-    muted: '#7D8B84',
-    paper: '#FAF7F0',
-    white: '#FFFEFB',
-    mint: '#E8F1EB',
-    mintDark: '#C8D9CC',
-    coral: '#AD496E',
-    coralSoft: '#F8E8EF',
-    gold: '#B58A4E',
-    line: '#E7E1D6',
-    green: '#17645B',
-    danger: '#A73D53',
-    navy: '#203E3A',
-    adminBackground: '#F1F4EF',
-  },
+  color: clinicBrand.colors,
   radius: {
     sm: 12,
     md: 20,

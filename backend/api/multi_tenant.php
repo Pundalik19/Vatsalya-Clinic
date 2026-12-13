@@ -11,6 +11,7 @@ function pc_mt_permissions(): array
         'patients.view', 'patients.create', 'patients.update', 'patients.delete',
         'visits.view', 'visits.create', 'visits.update', 'visits.delete',
         'revenue.view', 'revenue.create', 'revenue.update', 'revenue.delete',
+        'prescriptions.view', 'prescriptions.create', 'prescriptions.update', 'prescriptions.delete',
         'expenses.view', 'expenses.create', 'expenses.update', 'expenses.delete',
         'seminars.view', 'seminars.create', 'seminars.update', 'seminars.delete',
         'clinics.view', 'audit.view',
@@ -27,6 +28,7 @@ function pc_mt_role_permissions(string $role): array
             'clinics.view',
             'patients.view', 'patients.create', 'patients.update',
             'visits.view', 'visits.create', 'visits.update',
+            'prescriptions.view', 'prescriptions.create', 'prescriptions.update',
             'revenue.view', 'revenue.create', 'revenue.update',
             'expenses.view', 'expenses.create',
             'seminars.view', 'seminars.create', 'seminars.update',
@@ -195,6 +197,9 @@ function pc_mt_require_tenant_admin(array $tenant): void
 function pc_mt_route(PDO $db, array $config, string $action, string $method): bool
 {
     if (pc_mt_public_route($db, $config, $action, $method)) {
+        return true;
+    }
+    if (pc_mt_prescription_route($db, $config, $action, $method)) {
         return true;
     }
     if (pc_mt_module_route($db, $config, $action, $method)) {
@@ -373,6 +378,9 @@ function pc_mt_route(PDO $db, array $config, string $action, string $method): bo
     }
 
     if ($action === 'tenant-create' && $method === 'POST') {
+        if (($config['allow_user_tenant_creation'] ?? false) !== true) {
+            throw new ApiError('Clinic workspaces are provisioned privately by the deployment administrator.', 403);
+        }
         $body = pc_body();
         $name = pc_required($body, 'name', 160);
         $clinicName = pc_required($body, 'clinic_name', 120);
@@ -439,7 +447,7 @@ function pc_mt_route(PDO $db, array $config, string $action, string $method): bo
         if ($method === 'GET') {
             pc_mt_require_tenant_admin($tenant);
             $query = $db->prepare(
-                'SELECT p.user_id, p.full_name, p.phone, m.role, m.is_active, m.created_at
+                'SELECT p.id, p.user_id, p.full_name, p.phone, m.role, m.clinical_specialty, m.is_active, m.created_at
                  FROM tenant_memberships m JOIN profiles p ON p.user_id = m.user_id
                  WHERE m.tenant_id = ? ORDER BY p.full_name'
             );
@@ -453,15 +461,33 @@ function pc_mt_route(PDO $db, array $config, string $action, string $method): bo
             if ($phone === null) {
                 throw new ApiError('Enter a valid staff mobile number.');
             }
+            $fullName = pc_mt_string($body, 'full_name', 120, false);
+            $password = (string)($body['password'] ?? '');
             $role = trim((string)($body['role'] ?? ''));
             if (!in_array($role, ['admin', 'doctor', 'receptionist', 'custom'], true)) {
                 throw new ApiError('Choose a valid clinic role.');
             }
+            $specialty = $body['clinical_specialty'] ?? null;
+            if ($specialty !== null && !in_array($specialty, ['gynecologist', 'pediatrician', 'ophthalmologist', 'both'], true)) {
+                throw new ApiError('Choose a valid doctor specialty.');
+            }
+            if ($role !== 'doctor' && $specialty !== null) {
+                throw new ApiError('Only a doctor can be assigned a clinical specialty.');
+            }
             $profileQuery = $db->prepare('SELECT user_id FROM profiles WHERE phone = ?');
             $profileQuery->execute([$phone]);
             $memberId = $profileQuery->fetchColumn();
-            if (!$memberId) {
-                throw new ApiError('This user must create an account before being added to a clinic.', 404);
+            $createdAccount = !$memberId;
+            if ($createdAccount) {
+                if ($fullName === null || mb_strlen($fullName) < 2) {
+                    throw new ApiError('Enter the new staff member’s full name.');
+                }
+                if (mb_strlen($password) < 10 || strlen($password) > 72) {
+                    throw new ApiError('Set an initial password with at least 10 characters and no more than 72 UTF-8 bytes.');
+                }
+                $memberId = pc_uuid();
+            } elseif ($fullName !== null || $password !== '') {
+                throw new ApiError('This mobile number already has an account. Clear the new-account fields and add the existing user.');
             }
             if ($memberId === $user['user_id']) {
                 throw new ApiError('The clinic owner cannot be added as another staff member.');
@@ -476,6 +502,8 @@ function pc_mt_route(PDO $db, array $config, string $action, string $method): bo
             }
             $auditAction = $existingMembership ? 'membership.updated' : 'membership.created';
             $auditFields = ['role'];
+            if ($createdAccount) $auditFields[] = 'account_created';
+            if ($role === 'doctor') $auditFields[] = 'clinical_specialty';
             $resetPermissions = $existingMembership && (
                 $existingMembership['role'] !== $role || !(bool)$existingMembership['is_active']
             );
@@ -498,11 +526,18 @@ function pc_mt_route(PDO $db, array $config, string $action, string $method): bo
                         'DELETE FROM tenant_member_permissions WHERE tenant_id = ? AND user_id = ?'
                     )->execute([$tenant['id'], $memberId]);
                 }
+                if ($createdAccount) {
+                    $db->prepare(
+                        'INSERT INTO profiles (user_id, full_name, phone, password_hash)
+                         VALUES (?, ?, ?, ?)'
+                    )->execute([$memberId, $fullName, $phone, password_hash($password, PASSWORD_DEFAULT)]);
+                }
                 $db->prepare(
-                    'INSERT INTO tenant_memberships (tenant_id, user_id, role)
-                     VALUES (?, ?, ?)
-                     ON DUPLICATE KEY UPDATE role = VALUES(role), is_active = 1'
-                )->execute([$tenant['id'], $memberId, $role]);
+                    'INSERT INTO tenant_memberships (tenant_id, user_id, role, clinical_specialty)
+                     VALUES (?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE role = VALUES(role),
+                         clinical_specialty = VALUES(clinical_specialty), is_active = 1'
+                )->execute([$tenant['id'], $memberId, $role, $specialty]);
                 pc_mt_audit(
                     $db,
                     $user,
@@ -518,11 +553,58 @@ function pc_mt_route(PDO $db, array $config, string $action, string $method): bo
                 if ($db->inTransaction()) {
                     $db->rollBack();
                 }
+                if ($error instanceof PDOException && $error->getCode() === '23000') {
+                    throw new ApiError('An account with this mobile number was created at the same time. Add the existing account instead.', 409);
+                }
                 throw $error;
             }
-            pc_json(['ok' => true], 201);
+            pc_json(['ok' => true, 'created_account' => $createdAccount], 201);
         }
         throw new ApiError('Unsupported clinic staff operation.', 405);
+    }
+
+    if ($action === 'tenant-member-specialty' && $method === 'PATCH') {
+        $tenant = pc_mt_context($db, $user);
+        pc_mt_require_tenant_admin($tenant);
+        $body = pc_body();
+        $memberId = trim((string)($body['user_id'] ?? ''));
+        $specialty = $body['clinical_specialty'] ?? null;
+        if (
+            $memberId === ''
+            || ($specialty !== null && !in_array($specialty, ['gynecologist', 'pediatrician', 'ophthalmologist', 'both'], true))
+        ) {
+            throw new ApiError('Choose a valid doctor and clinical specialty.');
+        }
+        $member = $db->prepare(
+            'SELECT role FROM tenant_memberships WHERE tenant_id = ? AND user_id = ? AND is_active = 1'
+        );
+        $member->execute([$tenant['id'], $memberId]);
+        if ($member->fetchColumn() !== 'doctor') {
+            throw new ApiError('Only an active doctor can be assigned a specialty.', 404);
+        }
+        $db->beginTransaction();
+        try {
+            $db->prepare(
+                'UPDATE tenant_memberships SET clinical_specialty = ? WHERE tenant_id = ? AND user_id = ?'
+            )->execute([$specialty, $tenant['id'], $memberId]);
+            pc_mt_audit(
+                $db,
+                $user,
+                $tenant,
+                'membership.specialty_updated',
+                'membership',
+                $memberId,
+                ['clinical_specialty'],
+                $config,
+            );
+            $db->commit();
+        } catch (Throwable $error) {
+            if ($db->inTransaction()) {
+                $db->rollBack();
+            }
+            throw $error;
+        }
+        pc_json(['ok' => true]);
     }
 
     if ($action === 'tenant-member-status' && $method === 'PATCH') {
@@ -702,7 +784,7 @@ function pc_mt_route(PDO $db, array $config, string $action, string $method): bo
                     'verification_token' => $verificationToken,
                     'is_verified' => false,
                 ],
-                'verification_record' => '_vatsalya-clinic-verification.' . $hostname,
+                'verification_record' => '_' . $tenant['slug'] . '-clinic-verification.' . $hostname,
             ], 201);
         }
         if ($method === 'DELETE') {
@@ -746,7 +828,7 @@ function pc_mt_route(PDO $db, array $config, string $action, string $method): bo
         if (!$domain) {
             throw new ApiError('The domain could not be found for this clinic.', 404);
         }
-        $records = dns_get_record('_vatsalya-clinic-verification.' . $domain['hostname'], DNS_TXT);
+        $records = dns_get_record('_' . $tenant['slug'] . '-clinic-verification.' . $domain['hostname'], DNS_TXT);
         $verified = false;
         foreach ($records ?: [] as $record) {
             $txt = (string)($record['txt'] ?? '');

@@ -20,7 +20,7 @@ type OtherIncomeEntry = {
 
 export default function OtherIncomeScreen() {
   const { width } = useWindowDimensions();
-  const compact = width < 760;
+  const compact = width < 620;
   const [source, setSource] = useState('');
   const [description, setDescription] = useState('');
   const [amount, setAmount] = useState('');
@@ -148,8 +148,10 @@ export default function OtherIncomeScreen() {
               <Text style={styles.subtitle}>Log money received outside patient fees. It is included in total revenue and tracked separately.</Text>
             </View>
           </View>
-          <Field label="Income source" value={source} onChangeText={setSource} placeholder="e.g. seminar, consulting, interest" maxLength={80} />
-          <Field label="Details (optional)" value={description} onChangeText={setDescription} placeholder="Add a note for this entry" maxLength={255} />
+          <View style={[styles.row, compact && styles.rowCompact]}>
+            <View style={styles.fieldColumn}><Field label="Income source" value={source} onChangeText={setSource} placeholder="e.g. seminar, consulting, interest" maxLength={80} /></View>
+            <View style={styles.fieldColumn}><Field label="Details (optional)" value={description} onChangeText={setDescription} placeholder="Add a note for this entry" maxLength={255} /></View>
+          </View>
           <View style={[styles.row, compact && styles.rowCompact]}>
             <View style={styles.fieldColumn}><Field label="Amount (INR)" value={amount} onChangeText={setAmount} placeholder="0.00" keyboardType="decimal-pad" /></View>
             <View style={styles.fieldColumn}><DateTimeField label="Date received" mode="date" value={date} onChangeText={setDate} placeholder="05/11/2026" /></View>

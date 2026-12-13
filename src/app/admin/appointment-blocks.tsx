@@ -8,6 +8,7 @@ import { theme } from '@/constants/theme';
 import { formatDateDisplay, formatTimeDisplay, goaAppointmentIso } from '@/lib/dates';
 import { apiDelete, apiGet, apiPost } from '@/lib/api';
 import { scheduleDays, scheduleHours, type PublicClinicSchedule } from '@/lib/clinic-schedules';
+import type { ClinicDashboard } from '@/lib/tenant-access';
 
 type Block = { id: string; clinic_name: string | null; starts_at: string; ends_at: string; reason: string | null };
 type DatabaseClinicSchedule = PublicClinicSchedule & { name: string };
@@ -17,6 +18,8 @@ export default function AppointmentBlocksScreen() {
   const [clinicSchedules, setClinicSchedules] = useState<DatabaseClinicSchedule[]>([]);
   const [scheduleLoading, setScheduleLoading] = useState(true);
   const [scheduleError, setScheduleError] = useState<string | null>(null);
+  const [accessLoading, setAccessLoading] = useState(true);
+  const [canManage, setCanManage] = useState(false);
   const [clinic, setClinic] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
@@ -64,11 +67,19 @@ export default function AppointmentBlocksScreen() {
   };
 
   const load = useCallback(async () => {
+    setAccessLoading(true);
+    setError(null);
     try {
-      const response = await apiGet<{ blocks: Block[] }>('appointment-blocks');
+      const [response, access] = await Promise.all([
+        apiGet<{ blocks: Block[] }>('mt-appointment-blocks'),
+        apiGet<ClinicDashboard>('mt-dashboard'),
+      ]);
       setBlocks(response.blocks);
+      setCanManage(Boolean(access.permissions?.appointments.update));
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Could not load blocked times.');
+    } finally {
+      setAccessLoading(false);
     }
   }, []);
   useEffect(() => { const timer = setTimeout(() => { void load(); }, 0); return () => clearTimeout(timer); }, [load]);
@@ -77,7 +88,7 @@ export default function AppointmentBlocksScreen() {
     setScheduleLoading(true);
     setScheduleError(null);
     try {
-      const { clinics: rows } = await apiGet<{ clinics: DatabaseClinicSchedule[] }>('clinic-schedules');
+      const { clinics: rows } = await apiGet<{ clinics: DatabaseClinicSchedule[] }>('tenant-clinic-schedules');
       setClinicSchedules(rows.filter((item) => item.schedules.some((schedule) => schedule.is_active)));
     } catch (loadError) {
       setScheduleError(loadError instanceof Error ? loadError.message : 'Could not load clinic schedules.');
@@ -92,6 +103,10 @@ export default function AppointmentBlocksScreen() {
 
   const create = async () => {
     setError(null);
+    if (!canManage) {
+      setError('You need appointment update access to block availability.');
+      return;
+    }
     if (scheduleLoading || scheduleError || availableDates.length === 0) {
       setError('Clinic schedules are unavailable. Try again after they load.');
       return;
@@ -106,14 +121,17 @@ export default function AppointmentBlocksScreen() {
     } catch (saveError) { setError(saveError instanceof Error ? saveError.message : 'Could not block appointments.'); }
   };
   const remove = async (id: string) => {
-    try { await apiDelete('appointment-blocks', { id }); setSuccess('Appointment block removed.'); await load(); }
+    if (!canManage) return;
+    try { await apiDelete('mt-appointment-blocks', { id }); setSuccess('Appointment block removed.'); await load(); }
     catch (removeError) { setError(removeError instanceof Error ? removeError.message : 'Could not remove this block.'); }
   };
 
   return (
     <StaffArea active="Block appointments" title="Block appointment availability">
       <View style={styles.content}>
-        <Card style={styles.card}>
+        {accessLoading ? <Text style={styles.rangeHint}>Checking your scheduling permissions…</Text> : null}
+        {!accessLoading && !canManage ? <Notice>You can view appointment blocks. Ask an administrator for appointment update rights to manage them.</Notice> : null}
+        {canManage ? <Card style={styles.card}>
           <View style={styles.heading}><View style={styles.icon}><CalendarOff size={18} color={theme.color.coral} /></View><View style={styles.copy}><Text style={styles.title}>Doctor unavailable</Text><Text style={styles.text}>Block a short period for vacation, emergencies, or clinic-specific unavailability. Existing appointments stay unchanged.</Text></View></View>
           <Text style={styles.label}>Apply to</Text>
           <View style={styles.choices}>{[{ id: '', name: 'All clinics' }, ...clinicSchedules.map((item) => ({ id: item.slug, name: item.name }))].map((item) => <Pressable key={item.id} onPress={() => setClinic(item.id)} style={[styles.choice, clinic === item.id && styles.choiceActive]}><Text style={[styles.choiceText, clinic === item.id && styles.choiceTextActive]}>{item.name}</Text></Pressable>)}</View>
@@ -124,23 +142,23 @@ export default function AppointmentBlocksScreen() {
           <Text style={styles.rangeLabel}>Block from</Text>
           <View style={styles.dateChoices}>{availableDates.map((candidate) => {
             const value = dateValue(candidate);
-            return <Pressable key={`start-${value}`} onPress={() => { setStartDate(value); if (activeEnd && candidate > activeEnd) setEndDate(value); }} style={[styles.dateChoice, isDateSelected(candidate, activeStartDate) && styles.dateChoiceActive]}><Text style={[styles.dateChoiceDay, isDateSelected(candidate, activeStartDate) && styles.choiceTextActive]}>{candidate.toLocaleDateString('en-IN', { weekday: 'short' })}</Text><Text style={[styles.dateChoiceText, isDateSelected(candidate, activeStartDate) && styles.choiceTextActive]}>{candidate.getDate()} {candidate.toLocaleDateString('en-IN', { month: 'short' })}</Text></Pressable>;
+            return <Pressable key={`start-${value}`} onPress={() => { setStartDate(value); if (activeEnd && candidate > activeEnd) setEndDate(value); }} style={[styles.dateChoice, isDateSelected(candidate, activeStartDate) && styles.dateChoiceActive]}><Text style={[styles.dateChoiceDay, isDateSelected(candidate, activeStartDate) && styles.choiceTextActive]}>{candidate.toLocaleDateString('en-IN', { weekday: 'short' })}</Text><Text style={[styles.dateChoiceText, isDateSelected(candidate, activeStartDate) && styles.choiceTextActive]}>{value}</Text></Pressable>;
           })}</View>
           <Text style={styles.rangeLabel}>Block until</Text>
           <View style={styles.dateChoices}>{availableDates.map((candidate) => {
             const value = dateValue(candidate);
             const disabled = Boolean(activeStart && candidate < activeStart);
-            return <Pressable key={`end-${value}`} disabled={disabled} onPress={() => setEndDate(value)} style={[styles.dateChoice, isDateSelected(candidate, activeEndDate) && styles.dateChoiceActive, disabled && styles.dateChoiceDisabled]}><Text style={[styles.dateChoiceDay, isDateSelected(candidate, activeEndDate) && styles.choiceTextActive]}>{candidate.toLocaleDateString('en-IN', { weekday: 'short' })}</Text><Text style={[styles.dateChoiceText, isDateSelected(candidate, activeEndDate) && styles.choiceTextActive]}>{candidate.getDate()} {candidate.toLocaleDateString('en-IN', { month: 'short' })}</Text></Pressable>;
+            return <Pressable key={`end-${value}`} disabled={disabled} onPress={() => setEndDate(value)} style={[styles.dateChoice, isDateSelected(candidate, activeEndDate) && styles.dateChoiceActive, disabled && styles.dateChoiceDisabled]}><Text style={[styles.dateChoiceDay, isDateSelected(candidate, activeEndDate) && styles.choiceTextActive]}>{candidate.toLocaleDateString('en-IN', { weekday: 'short' })}</Text><Text style={[styles.dateChoiceText, isDateSelected(candidate, activeEndDate) && styles.choiceTextActive]}>{value}</Text></Pressable>;
           })}</View>
           <Text style={styles.rangeHint}>The selected time window will be blocked on every scheduled clinic day between these dates.</Text>
           <DateTimeField label="Starts at" mode="time" value={start} onChangeText={setStart} />
           <DateTimeField label="Ends at" mode="time" value={end} onChangeText={setEnd} />
           <Field label="Reason (optional)" value={reason} onChangeText={setReason} placeholder="Vacation, unavailable…" />
-          <AppButton disabled={scheduleLoading || Boolean(scheduleError) || availableDates.length === 0} onPress={() => void create()}>Block bookings</AppButton>
-        </Card>
+          <AppButton disabled={accessLoading || scheduleLoading || Boolean(scheduleError) || availableDates.length === 0} onPress={() => void create()}>Block bookings</AppButton>
+        </Card> : null}
         {success ? <Notice tone="success">{success}</Notice> : null}
         {error ? <Notice tone="error">{error}</Notice> : null}
-        {blocks.map((block) => <Card key={block.id} style={styles.row}><View style={styles.rowCopy}><Text style={styles.rowTitle}>{block.clinic_name ?? 'All clinics'}</Text><Text style={styles.text}>Blocked from {formatDateDisplay(block.starts_at)} {formatTimeDisplay(block.starts_at)} to {formatDateDisplay(block.ends_at)} {formatTimeDisplay(block.ends_at)}</Text><Text style={styles.blockStatus}>{block.reason ? `Reason: ${block.reason}` : 'Doctor not available'}</Text></View><Pressable onPress={() => void remove(block.id)} style={styles.remove}><Trash2 size={16} color={theme.color.coral} /></Pressable></Card>)}
+        {blocks.map((block) => <Card key={block.id} style={styles.row}><View style={styles.rowCopy}><Text style={styles.rowTitle}>{block.clinic_name ?? 'All clinics'}</Text><Text style={styles.text}>Blocked from {formatDateDisplay(block.starts_at)} {formatTimeDisplay(block.starts_at)} to {formatDateDisplay(block.ends_at)} {formatTimeDisplay(block.ends_at)}</Text><Text style={styles.blockStatus}>{block.reason ? `Reason: ${block.reason}` : 'Doctor not available'}</Text></View>{canManage ? <Pressable accessibilityRole="button" accessibilityLabel="Remove appointment block" onPress={() => void remove(block.id)} style={styles.remove}><Trash2 size={16} color={theme.color.coral} /></Pressable> : null}</Card>)}
       </View>
     </StaffArea>
   );
@@ -158,7 +176,7 @@ const styles = StyleSheet.create({
   rangeLabel: { color: theme.color.ink, fontSize: 12, fontWeight: '800', marginTop: 4 },
   rangeHint: { color: theme.color.muted, fontSize: 12, lineHeight: 18 },
   dateChoices: { flexDirection: 'row', flexWrap: 'wrap', gap: 7 },
-  dateChoice: { minWidth: 68, borderWidth: 1, borderColor: theme.color.line, borderRadius: 10, paddingVertical: 8, paddingHorizontal: 8, alignItems: 'center' },
+  dateChoice: { minWidth: 84, borderWidth: 1, borderColor: theme.color.line, borderRadius: 10, paddingVertical: 8, paddingHorizontal: 8, alignItems: 'center' },
   dateChoiceActive: { backgroundColor: theme.color.ink, borderColor: theme.color.ink },
   dateChoiceDay: { color: theme.color.green, fontSize: 10, fontWeight: '800' },
   dateChoiceText: { color: theme.color.ink, fontSize: 11, fontWeight: '700', marginTop: 3 },

@@ -14,6 +14,16 @@ $db = new PDO($dsn, $username, $password, [
     PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
 ]);
 
+$profileDisplayId = $db->query("SHOW COLUMNS FROM profiles LIKE 'id'")->fetch();
+if (
+    !$profileDisplayId
+    || !str_contains(strtolower((string)$profileDisplayId['Type']), 'bigint')
+    || !str_contains(strtolower((string)$profileDisplayId['Type']), 'unsigned')
+    || !str_contains(strtolower((string)$profileDisplayId['Extra']), 'auto_increment')
+) {
+    throw new RuntimeException('Profiles must have a numeric auto-increment display ID.');
+}
+
 $fixture = $db->query(
     "SELECT t.id AS tenant_id, c.id AS clinic_id, p.id AS patient_id, r.id AS record_id
      FROM tenants t
@@ -141,6 +151,69 @@ $autoIncrementIds = (int)$db->query(
 )->fetchColumn();
 if ($autoIncrementIds !== 7) {
     throw new RuntimeException('Core clinic and patient records must use auto-increment integer IDs.');
+}
+
+$specialtyColumns = (int)$db->query(
+    "SELECT COUNT(*) FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND ((TABLE_NAME = 'tenant_memberships' AND COLUMN_NAME = 'clinical_specialty')
+         OR (TABLE_NAME = 'appointments' AND COLUMN_NAME IN ('specialty', 'doctor_user_id')))"
+)->fetchColumn();
+$doctorMembershipForeignKey = (int)$db->query(
+    "SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME = 'appointments'
+       AND CONSTRAINT_NAME = 'appointments_doctor_membership_fk'
+       AND REFERENCED_TABLE_NAME = 'tenant_memberships'"
+)->fetchColumn();
+if ($specialtyColumns !== 3 || $doctorMembershipForeignKey !== 2) {
+    throw new RuntimeException('Appointments must persist specialty assignment and enforce tenant doctor membership.');
+}
+
+$prescriptionTables = (int)$db->query(
+    "SELECT COUNT(*) FROM information_schema.TABLES
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME IN (
+         'tenant_prescription_medicines', 'tenant_prescription_doses',
+         'prescriptions', 'prescription_items'
+       )"
+)->fetchColumn();
+$prescriptionIds = (int)$db->query(
+    "SELECT COUNT(*) FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME IN (
+         'tenant_prescription_medicines', 'tenant_prescription_doses',
+         'prescriptions', 'prescription_items'
+       )
+       AND COLUMN_NAME = 'id'
+       AND DATA_TYPE = 'bigint'
+       AND EXTRA LIKE '%auto_increment%'"
+)->fetchColumn();
+$prescriptionDirectionFields = (int)$db->query(
+    "SELECT COUNT(*) FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME = 'prescription_items'
+       AND COLUMN_NAME IN ('frequency', 'duration', 'instructions')"
+)->fetchColumn();
+$prescriptionTenantConstraints = (int)$db->query(
+    "SELECT COUNT(DISTINCT CONSTRAINT_NAME) FROM information_schema.KEY_COLUMN_USAGE
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME IN (
+         'tenant_prescription_doses', 'prescriptions', 'prescription_items'
+       )
+       AND REFERENCED_TABLE_NAME IS NOT NULL
+       AND CONSTRAINT_NAME IN (
+         'prescription_doses_medicine_tenant_fk',
+         'prescriptions_clinic_tenant_fk',
+         'prescriptions_patient_tenant_fk',
+         'prescriptions_visit_patient_tenant_fk',
+         'prescription_items_prescription_tenant_fk',
+         'prescription_items_medicine_tenant_fk',
+         'prescription_items_dose_medicine_tenant_fk'
+       )"
+)->fetchColumn();
+if ($prescriptionTables !== 4 || $prescriptionIds !== 4 || $prescriptionDirectionFields !== 3 || $prescriptionTenantConstraints !== 7) {
+    throw new RuntimeException('Prescription masters, clinical directions, numeric IDs, and tenant-scoped foreign keys must be present.');
 }
 
 echo "Tenant schema constraints passed.\n";

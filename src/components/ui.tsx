@@ -72,6 +72,8 @@ export function Field({ label, hint, style, containerStyle, ...inputProps }: Fie
         placeholderTextColor={theme.color.muted}
         style={[styles.field, inputProps.multiline && styles.fieldMultiline, style]}
         {...inputProps}
+        accessibilityLabel={inputProps.accessibilityLabel ?? label}
+        accessibilityHint={inputProps.accessibilityHint ?? hint}
       />
       {hint ? <Text style={styles.fieldHint}>{hint}</Text> : null}
     </View>

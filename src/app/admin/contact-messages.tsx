@@ -4,6 +4,7 @@ import { StaffArea } from '@/components/StaffArea';
 import { AppButton, Card, Field, Notice } from '@/components/ui';
 import { theme } from '@/constants/theme';
 import { apiGet, apiPost } from '@/lib/api';
+import { formatDateTimeDisplay } from '@/lib/dates';
 
 type Reply = { id: string; message: string; author_name: string; created_at: string };
 type Message = { id: string; full_name: string; email: string | null; message: string; created_at: string; replies: Reply[] };
@@ -39,10 +40,10 @@ export default function ContactMessagesScreen() {
     {error ? <Notice tone="error">{error}</Notice> : null}
     {messages.length === 0 ? <Text style={styles.muted}>No contact messages yet.</Text> : messages.map((item) => <Card key={item.id} style={styles.card}>
       <Text style={styles.name}>{item.full_name}</Text>
-      <Text style={styles.meta}>{item.email || 'No email provided'} · {new Date(item.created_at).toLocaleString('en-IN')}</Text>
+      <Text style={styles.meta}>{item.email || 'No email provided'} · {formatDateTimeDisplay(item.created_at)}</Text>
       <Text style={styles.message}>{item.message}</Text>
       {item.replies.map((reply) => <View key={reply.id} style={styles.replyBox}>
-        <Text style={styles.replyMeta}>{reply.author_name} · {new Date(reply.created_at).toLocaleString('en-IN')}</Text>
+        <Text style={styles.replyMeta}>{reply.author_name} · {formatDateTimeDisplay(reply.created_at)}</Text>
         <Text style={styles.replyMessage}>{reply.message}</Text>
       </View>)}
       <Field

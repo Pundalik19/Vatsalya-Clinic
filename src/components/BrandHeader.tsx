@@ -3,6 +3,7 @@ import { ArrowUpRight, HeartPulse, Menu } from 'lucide-react-native';
 import { useState } from 'react';
 import { AccessibilityInfo, Platform, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { theme } from '@/constants/theme';
+import { clinicBrand } from '@/constants/clinic-brand';
 import { AppButton } from '@/components/ui';
 import { useAccessibility } from '@/components/AccessibilityProvider';
 
@@ -55,8 +56,8 @@ export function BrandHeader() {
           <HeartPulse size={25} color={theme.color.green} />
         </View>
         <View>
-          <Text style={styles.brandName}>Vatsalya Clinic</Text>
-          <Text style={styles.brandCaption}>MOTHER & CHILD CARE</Text>
+          <Text style={styles.brandName}>{clinicBrand.appName}</Text>
+          <Text style={styles.brandCaption}>{clinicBrand.id === 'dr-tanvi' ? 'OPHTHALMOLOGY' : 'MOTHER & CHILD CARE'}</Text>
         </View>
         </Pressable>
       {compact ? (

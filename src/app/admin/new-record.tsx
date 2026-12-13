@@ -3,19 +3,36 @@ import { router, useLocalSearchParams } from 'expo-router';
 import { Camera, Check, ChevronDown, FilePlus2, QrCode, Search } from 'lucide-react-native';
 import { useEffect, useState } from 'react';
 import { Alert, Image, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
-import { useAuth } from '@/auth/AuthProvider';
 import { StaffArea } from '@/components/StaffArea';
 import { AppButton, Card, Field, Notice } from '@/components/ui';
 import { DateTimeField } from '@/components/DateTimeField';
 import { caseCategories, type CaseCategory } from '@/constants/case-categories';
-import { clinics } from '@/constants/clinics';
 import { theme } from '@/constants/theme';
-import { goaDateInput, goaDateIso, goaNoonIso } from '@/lib/dates';
+import { goaDateInput, goaDateIso, goaDateTimeStorage } from '@/lib/dates';
 import { apiGet, apiPost, apiUpload, isBackendConfigured } from '@/lib/api';
 
-type PatientLookup = { id: string; patient_code: string; full_name: string; phone?: string | null };
+type PatientLookup = {
+  id: string;
+  patient_code: string;
+  full_name: string;
+  phone?: string | null;
+  email?: string | null;
+  date_of_birth?: string | null;
+  height_cm?: number | string | null;
+  weight_kg?: number | string | null;
+};
+type Clinic = { id: string; slug: string; name: string };
 type CaseType = { id: string; category: CaseCategory; name: string };
-type RecordResult = { patient_id: string; patient_code: string; record_id: string; bill_created: boolean };
+type RecordResult = {
+  patient_id: string;
+  patient_code: string;
+  record_id: string;
+  bill_created: boolean;
+  invoice_number?: string | null;
+  amount?: number;
+  amount_paid?: number;
+  balance_amount?: number;
+};
 
 function isRecordResult(value: unknown): value is RecordResult {
   if (!value || typeof value !== 'object') return false;
@@ -23,13 +40,15 @@ function isRecordResult(value: unknown): value is RecordResult {
   return typeof result.patient_id === 'string'
     && typeof result.patient_code === 'string'
     && typeof result.record_id === 'string'
-    && typeof result.bill_created === 'boolean';
+    && typeof result.bill_created === 'boolean'
+    && (result.amount === undefined || typeof result.amount === 'number')
+    && (result.amount_paid === undefined || typeof result.amount_paid === 'number')
+    && (result.balance_amount === undefined || typeof result.balance_amount === 'number');
 }
 
 export default function NewRecordScreen() {
   const { width } = useWindowDimensions();
   const compact = width < 650;
-  const { profile } = useAuth();
   const { patient_id: patientIdParam } = useLocalSearchParams<{ patient_id?: string }>();
   const [patientCode, setPatientCode] = useState('');
   const [patient, setPatient] = useState<PatientLookup | null>(null);
@@ -42,7 +61,8 @@ export default function NewRecordScreen() {
   const [isRelative, setIsRelative] = useState(false);
   const [height, setHeight] = useState('');
   const [weight, setWeight] = useState('');
-  const [clinicSlug, setClinicSlug] = useState(clinics[0].id);
+  const [clinics, setClinics] = useState<Clinic[]>([]);
+  const [clinicId, setClinicId] = useState('');
   const [visitDate, setVisitDate] = useState(goaDateInput());
   const [caseCategory, setCaseCategory] = useState<CaseCategory>('consultation');
   const [caseCategoryOpen, setCaseCategoryOpen] = useState(false);
@@ -53,7 +73,8 @@ export default function NewRecordScreen() {
   const [diagnosis, setDiagnosis] = useState('');
   const [plan, setPlan] = useState('');
   const [fee, setFee] = useState('');
-  const [paymentStatus, setPaymentStatus] = useState<'pending' | 'paid'>('pending');
+  const [discount, setDiscount] = useState('0');
+  const [amountPaid, setAmountPaid] = useState('');
   const [paymentMode, setPaymentMode] = useState<'cash' | 'online'>('cash');
   const [paymentDate, setPaymentDate] = useState(goaDateInput());
   const [attachment, setAttachment] = useState<ImagePicker.ImagePickerAsset | null>(null);
@@ -64,6 +85,17 @@ export default function NewRecordScreen() {
   const [savedRecordId, setSavedRecordId] = useState<string | null>(null);
   const availableCaseTypes = caseTypes.filter((item) => item.category === caseCategory);
   const selectedCaseType = availableCaseTypes.find((item) => String(item.id) === caseTypeId);
+  const age = calculateAge(dateOfBirth);
+  const bmi = calculateBmi(height, weight);
+  const toAmount = (value: string) => {
+    const parsed = Number(value || 0);
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  const grossAmount = toAmount(fee);
+  const discountAmount = toAmount(discount);
+  const receivedAmount = toAmount(amountPaid);
+  const netAmount = Math.max(0, Math.round((grossAmount - discountAmount) * 100) / 100);
+  const pendingAmount = Math.max(0, Math.round((netAmount - receivedAmount) * 100) / 100);
 
   const showSaveError = (message: string) => {
     setError(message);
@@ -71,16 +103,40 @@ export default function NewRecordScreen() {
   };
 
   useEffect(() => {
+    let active = true;
+    const timer = setTimeout(() => {
+      void apiGet<{ clinics: Clinic[] }>('mt-clinics')
+        .then(({ clinics: rows }) => {
+          if (!active) return;
+          setClinics(rows);
+          setClinicId((current) => current || rows[0]?.id || '');
+        })
+        .catch((loadError: unknown) => {
+          if (active) setError(loadError instanceof Error ? loadError.message : 'Could not load clinic locations.');
+        });
+    }, 0);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!patientIdParam) return;
     let active = true;
     const timer = setTimeout(() => {
-      void apiGet<{ patient: PatientLookup }>('patients', { id: patientIdParam })
-        .then(({ patient: found }) => {
+      void apiGet<{ item: PatientLookup }>('mt-module', { module: 'patients', id: patientIdParam })
+        .then(({ item: found }) => {
           if (!active) return;
-          setPatient(found);
+          const linked = { ...found, id: String(found.id) };
+          setPatient(linked);
           setName(found.full_name);
           setPhone(found.phone ?? '');
           setPatientCode(found.patient_code);
+          setEmail(found.email ?? '');
+          setDateOfBirth(found.date_of_birth ?? '');
+          setHeight(found.height_cm === null || found.height_cm === undefined ? '' : String(found.height_cm));
+          setWeight(found.weight_kg === null || found.weight_kg === undefined ? '' : String(found.weight_kg));
           setSuccess(`Patient linked: ${found.patient_code} · ${found.full_name}`);
         })
         .catch((loadError: unknown) => {
@@ -96,7 +152,7 @@ export default function NewRecordScreen() {
   useEffect(() => {
     let active = true;
     const timer = setTimeout(() => {
-      void apiGet<{ case_types: CaseType[] }>('case-types')
+      void apiGet<{ case_types: CaseType[] }>('mt-case-types')
         .then(({ case_types: rows }) => {
           if (!active) return;
           setCaseTypes(rows);
@@ -118,6 +174,10 @@ export default function NewRecordScreen() {
     setName(found.full_name);
     setPhone(found.phone ?? '');
     setPatientCode(found.patient_code);
+    setEmail(found.email ?? '');
+    setDateOfBirth(found.date_of_birth ?? '');
+    setHeight(found.height_cm === null || found.height_cm === undefined ? '' : String(found.height_cm));
+    setWeight(found.weight_kg === null || found.weight_kg === undefined ? '' : String(found.weight_kg));
     setSuccess(`Patient linked: ${found.patient_code} · ${found.full_name}`);
     setError(null);
   };
@@ -132,7 +192,10 @@ export default function NewRecordScreen() {
     setPatientMatches([]);
     setError(null);
     try {
-      const { patients: rows } = await apiGet<{ patients: PatientLookup[] }>('patients', { q: query });
+      const { patients: rows } = await apiGet<{ patients: PatientLookup[] }>(
+        'mt-module',
+        { module: 'patients', q: query },
+      );
       if (rows.length === 0) {
         setPatientMatches([]);
         setError('No patient matched that ID, name or mobile number.');
@@ -172,11 +235,15 @@ export default function NewRecordScreen() {
   };
 
   const saveRecord = async () => {
-    if (!isBackendConfigured || (profile?.role !== 'doctor' && profile?.role !== 'admin')) {
-      showSaveError('Only an authorised doctor account can create a clinical record.');
+    if (!isBackendConfigured) {
+      showSaveError('Connect the clinic workspace before creating a clinical record.');
       return;
     }
-    if (!patient && (!name.trim() || (phone.trim() && phone.trim().replace(/\D/g, '').length < 8))) {
+    if (!clinicId) {
+      showSaveError('Choose an active clinic location.');
+      return;
+    }
+    if (!patient && (!name.trim() || name.trim().length < 2 || (phone.trim() && phone.trim().replace(/\D/g, '').length < 8))) {
       showSaveError('Enter a patient name and a valid mobile number if available, or find an existing patient by ID.');
       return;
     }
@@ -185,7 +252,7 @@ export default function NewRecordScreen() {
       showSaveError('Enter a valid date of birth in DD/MM/YYYY format.');
       return;
     }
-    const visitedAt = goaNoonIso(visitDate);
+    const visitedAt = goaDateTimeStorage(visitDate, '12:00 PM');
     if (!visitedAt) {
       showSaveError('Enter a valid visit date in DD/MM/YYYY format.');
       return;
@@ -194,13 +261,25 @@ export default function NewRecordScreen() {
       showSaveError('Choose a visit category and case type.');
       return;
     }
-    const amount = paymentStatus === 'paid' ? Number(fee) : null;
-    if (paymentStatus === 'paid' && (!fee.trim() || !Number.isFinite(amount) || amount === null || amount <= 0)) {
-      showSaveError('Enter the amount received for a paid visit.');
+    const validMoney = (value: string) => value.trim() === '' || /^\d{1,10}(?:\.\d{1,2})?$/.test(value.trim());
+    if (!validMoney(fee) || !validMoney(discount) || !validMoney(amountPaid)) {
+      showSaveError('Enter amounts with no more than two decimal places.');
       return;
     }
-    const paidAt = paymentStatus === 'paid' ? goaNoonIso(paymentDate) : null;
-    if (paymentStatus === 'paid' && !paidAt) {
+    const total = Number(fee || 0);
+    const rebate = Number(discount || 0);
+    const received = Number(amountPaid || 0);
+    if (total < 0 || rebate < 0 || received < 0 || rebate > total || received > total - rebate) {
+      showSaveError('The discount and amount received must not exceed the bill total.');
+      return;
+    }
+    if ((height.trim() && (!Number.isFinite(Number(height)) || Number(height) <= 0 || Number(height) > 300))
+      || (weight.trim() && (!Number.isFinite(Number(weight)) || Number(weight) <= 0 || Number(weight) > 700))) {
+      showSaveError('Enter a valid height in centimetres and weight in kilograms.');
+      return;
+    }
+    const paidAt = received > 0 ? goaDateTimeStorage(paymentDate, '12:00 PM') : null;
+    if (received > 0 && !paidAt) {
       showSaveError('Enter a valid payment date in DD/MM/YYYY format.');
       return;
     }
@@ -209,42 +288,39 @@ export default function NewRecordScreen() {
     setError(null);
     setSuccess(null);
     try {
-      const data = await apiPost<RecordResult>('records', {
-        patient_id: patient?.id ?? null,
+      const data = await apiPost<RecordResult>('mt-module', {
         patient_name: name.trim(),
         patient_phone: phone.trim(),
         patient_email: email.trim() || null,
+        patient_id: patient?.id ?? null,
         date_of_birth: birthDate,
-        is_relative: !patient && isRelative,
         relationship: isRelative ? relationship.trim() : 'self',
         height_cm: height.trim() || null,
         weight_kg: weight.trim() || null,
-        clinic_slug: clinicSlug,
+        clinic_id: clinicId,
         visited_at: visitedAt,
-        case_category: caseCategory,
         case_type_id: Number(caseTypeId),
         chief_complaint: complaint.trim(),
         history: history.trim(),
         diagnosis: diagnosis.trim(),
         treatment_plan: plan.trim(),
         clinical_notes: '',
-        fee_amount: amount,
-        discount_amount: 0,
-        amount_paid: amount,
+        fee_amount: total,
+        discount_amount: rebate,
+        amount_paid: received,
         fee_description: selectedCaseType.name,
-        payment_status: paymentStatus,
-        payment_mode: paymentStatus === 'paid' ? paymentMode : null,
+        payment_mode: received > 0 ? paymentMode : null,
         payment_date: paidAt,
-      });
+      }, { module: 'visits' });
       if (!isRecordResult(data)) throw new Error('The patient record was saved, but its generated identifiers could not be read.');
 
       setSavedPatientId(data.patient_id);
-      setSavedRecordId(data.record_id);
+      setSavedRecordId(data.bill_created ? data.record_id : null);
       setPatient({ id: data.patient_id, patient_code: data.patient_code, full_name: name.trim() });
       let attachmentWarning: string | null = null;
       if (attachment) {
         try {
-          await apiUpload('record-attachment', { id: data.record_id }, attachment);
+          await apiUpload('mt-record-attachment', { id: data.record_id }, attachment);
         } catch (attachmentError) {
           const detail = attachmentError instanceof Error ? attachmentError.message : 'an unexpected error occurred';
           attachmentWarning = `Record saved (${data.patient_code}), but image attachment could not be completed: ${detail}`;
@@ -253,15 +329,7 @@ export default function NewRecordScreen() {
 
       let billMessage = '';
       if (data.bill_created) {
-        try {
-          const { invoice } = await apiGet<{ invoice: { invoice_number: string; amount: number; amount_paid: number; balance_amount: number; payment_status: string } }>(
-            'invoice',
-            { id: data.record_id },
-          );
-          billMessage = ` Bill ${invoice.invoice_number} · total ₹${Number(invoice.amount).toLocaleString('en-IN')} · received ₹${Number(invoice.amount_paid).toLocaleString('en-IN')} · balance ₹${Number(invoice.balance_amount).toLocaleString('en-IN')}.`;
-        } catch (invoiceError) {
-          billMessage = ` The record is saved, but the bill could not be loaded: ${invoiceError instanceof Error ? invoiceError.message : 'server error'}`;
-        }
+        billMessage = ` Bill ${data.invoice_number ?? ''} · total ₹${Number(data.amount ?? 0).toLocaleString('en-IN')} · received ₹${Number(data.amount_paid ?? 0).toLocaleString('en-IN')} · balance ₹${Number(data.balance_amount ?? 0).toLocaleString('en-IN')}.`;
       }
 
       const savedMessage = `Record saved · Patient ID ${data.patient_code}.${billMessage}`;
@@ -286,8 +354,9 @@ export default function NewRecordScreen() {
       setDiagnosis('');
       setPlan('');
       setFee('');
+      setDiscount('0');
+      setAmountPaid('');
       setPaymentDate(goaDateInput());
-      setPaymentStatus('pending');
       setAttachment(null);
     } catch (saveError) {
       const message = saveError instanceof Error ? saveError.message : 'Could not save this patient record.';
@@ -360,13 +429,17 @@ export default function NewRecordScreen() {
             </>
           ) : null}
           <View style={[styles.twoFields, compact && styles.twoFieldsCompact]}>
-            <View style={styles.fieldColumn}><DateTimeField label="Date of birth (optional)" mode="date" value={dateOfBirth} onChangeText={setDateOfBirth} placeholder="25/04/1990" /></View>
+            <View style={styles.fieldColumn}>
+              <DateTimeField label="Date of birth (optional)" mode="date" value={dateOfBirth} onChangeText={setDateOfBirth} placeholder="25/04/1990" />
+              <Text style={styles.calculatedValue}>{age === null ? 'Age will appear from date of birth' : `Calculated age · ${age} years`}</Text>
+            </View>
             <View style={styles.fieldColumn}><Field label="Email (optional)" value={email} onChangeText={setEmail} placeholder="patient@example.com" keyboardType="email-address" autoCapitalize="none" /></View>
           </View>
           <View style={[styles.twoFields, compact && styles.twoFieldsCompact]}>
             <View style={styles.fieldColumn}><Field label="Height (cm)" value={height} onChangeText={setHeight} placeholder="e.g. 168" keyboardType="decimal-pad" /></View>
             <View style={styles.fieldColumn}><Field label="Weight (kg)" value={weight} onChangeText={setWeight} placeholder="e.g. 64.5" keyboardType="decimal-pad" /></View>
           </View>
+          <Text style={styles.calculatedValue}>{bmi === null ? 'BMI appears when valid height and weight are entered' : `BMI · ${bmi} kg/m²`}</Text>
         </Card>
 
         <Card style={styles.card}>
@@ -377,8 +450,8 @@ export default function NewRecordScreen() {
           <Text style={styles.fieldLabel}>Select hospital / clinic</Text>
           <View style={styles.clinicPicker}>
             {clinics.map((clinic) => (
-              <Pressable key={clinic.id} onPress={() => setClinicSlug(clinic.id)} style={[styles.clinicChip, clinicSlug === clinic.id && styles.clinicChipActive]}>
-                <Text style={[styles.clinicChipText, clinicSlug === clinic.id && styles.clinicChipTextActive]}>{clinic.name}</Text>
+              <Pressable key={clinic.id} onPress={() => setClinicId(String(clinic.id))} style={[styles.clinicChip, clinicId === String(clinic.id) && styles.clinicChipActive]}>
+                <Text style={[styles.clinicChipText, clinicId === String(clinic.id) && styles.clinicChipTextActive]}>{clinic.name}</Text>
               </Pressable>
             ))}
           </View>
@@ -432,10 +505,10 @@ export default function NewRecordScreen() {
             <View style={styles.fieldColumn}><DateTimeField label="Visit date" mode="date" value={visitDate} onChangeText={setVisitDate} placeholder="05/11/2026" /></View>
             <View style={styles.fieldColumn}><Field label="Chief complaint (optional)" value={complaint} onChangeText={setComplaint} placeholder="Reason for visit" /></View>
           </View>
-          <Field label="Relevant patient history (optional)" value={history} onChangeText={setHistory} placeholder="Symptoms, duration, relevant medical or surgical history…" multiline />
+          <Field label="Relevant patient history (optional)" value={history} onChangeText={setHistory} placeholder="Symptoms, duration, relevant medical or surgical history…" multiline style={styles.compactNoteField} />
           <View style={[styles.twoFields, compact && styles.twoFieldsCompact]}>
-            <View style={styles.fieldColumn}><Field label="Assessment / diagnosis (optional)" value={diagnosis} onChangeText={setDiagnosis} placeholder="Clinical assessment" multiline /></View>
-            <View style={styles.fieldColumn}><Field label="Plan / treatment (optional)" value={plan} onChangeText={setPlan} placeholder="Plan and follow-up" multiline /></View>
+            <View style={styles.fieldColumn}><Field label="Assessment / diagnosis (optional)" value={diagnosis} onChangeText={setDiagnosis} placeholder="Clinical assessment" multiline style={styles.compactNoteField} /></View>
+            <View style={styles.fieldColumn}><Field label="Plan / treatment (optional)" value={plan} onChangeText={setPlan} placeholder="Plan and follow-up" multiline style={styles.compactNoteField} /></View>
           </View>
           <Text style={styles.fieldLabel}>Attach a report or screenshot</Text>
           <Pressable onPress={() => void chooseAttachment()} style={styles.uploadBox}>
@@ -455,29 +528,42 @@ export default function NewRecordScreen() {
         <Card style={styles.card}>
           <View style={styles.cardHeading}>
             <View style={[styles.sectionIcon, styles.sectionIconGold]}><Text style={styles.rupee}>₹</Text></View>
-            <View><Text style={styles.sectionTitle}>Visit payment</Text><Text style={styles.sectionHint}>Select the payment status first. Pending visits save without requesting an amount.</Text></View>
+            <View><Text style={styles.sectionTitle}>Visit payment</Text><Text style={styles.sectionHint}>Enter the bill and amount received. The outstanding balance updates automatically.</Text></View>
           </View>
-          <Text style={styles.fieldLabel}>Payment status</Text>
-          <View style={styles.paymentOptions}>
-            {([
-              { value: 'pending', label: 'Payment pending' },
-              { value: 'paid', label: 'Paid' },
-            ] as const).map((option) => (
-              <Pressable key={option.value} onPress={() => setPaymentStatus(option.value)} style={[styles.paymentOption, paymentStatus === option.value && styles.paymentOptionActive]}>
-                <Text style={[styles.paymentOptionText, paymentStatus === option.value && styles.paymentOptionTextActive]}>{option.label}</Text>
-              </Pressable>
-            ))}
+          <View style={[styles.twoFields, compact && styles.twoFieldsCompact]}>
+            <View style={styles.fieldColumn}>
+              <Field label="Bill amount (INR)" value={fee} onChangeText={setFee} placeholder="0.00" keyboardType="decimal-pad" />
+            </View>
+            <View style={styles.fieldColumn}>
+              <Field label="Discount (INR)" value={discount} onChangeText={setDiscount} placeholder="0.00" keyboardType="decimal-pad" />
+            </View>
           </View>
-          {paymentStatus === 'paid' ? (
-            <>
-              <View style={[styles.twoFields, compact && styles.twoFieldsCompact]}>
-                <View style={styles.fieldColumn}>
-                  <Field label="Amount received (INR)" value={fee} onChangeText={setFee} placeholder="0.00" keyboardType="decimal-pad" />
-                </View>
-                <View style={styles.fieldColumn}>
-                  <DateTimeField label="Payment date" mode="date" value={paymentDate} onChangeText={setPaymentDate} placeholder="05/11/2026" />
-                </View>
+          <View style={[styles.twoFields, compact && styles.twoFieldsCompact]}>
+            <View style={styles.fieldColumn}>
+              <Field label="Amount received (INR)" value={amountPaid} onChangeText={setAmountPaid} placeholder="0.00" keyboardType="decimal-pad" />
+            </View>
+            {receivedAmount > 0 ? (
+              <View style={styles.fieldColumn}>
+                <DateTimeField label="Payment date" mode="date" value={paymentDate} onChangeText={setPaymentDate} placeholder="05/11/2026" />
               </View>
+            ) : null}
+          </View>
+          <View style={styles.paymentPreview}>
+            <View style={styles.paymentPreviewItem}>
+              <Text style={styles.paymentPreviewLabel}>Net bill</Text>
+              <Text style={styles.paymentPreviewAmount}>₹{netAmount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</Text>
+            </View>
+            <View style={styles.paymentPreviewItem}>
+              <Text style={styles.paymentPreviewLabel}>Received</Text>
+              <Text style={styles.paymentPreviewReceived}>₹{receivedAmount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</Text>
+            </View>
+            <View style={styles.paymentPreviewItem}>
+              <Text style={styles.paymentPreviewLabel}>Pending</Text>
+              <Text style={styles.paymentPreviewPending}>₹{pendingAmount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</Text>
+            </View>
+          </View>
+          {receivedAmount > 0 ? (
+            <>
               <Text style={styles.fieldLabel}>Mode of payment</Text>
               <View style={styles.paymentOptions}>
                 {([
@@ -503,7 +589,7 @@ export default function NewRecordScreen() {
 
 const styles = StyleSheet.create({
   content: { gap: 16, paddingBottom: 40 },
-  card: { padding: 20 },
+  card: { padding: 16 },
   cardHeading: { flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 17 },
   sectionIcon: { width: 36, height: 36, borderRadius: 13, backgroundColor: theme.color.mint, alignItems: 'center', justifyContent: 'center' },
   sectionIconCoral: { backgroundColor: theme.color.coralSoft },
@@ -514,6 +600,14 @@ const styles = StyleSheet.create({
   paymentOptionActive: { backgroundColor: theme.color.ink, borderColor: theme.color.ink },
   paymentOptionText: { color: theme.color.ink, fontSize: 13, fontWeight: '700' },
   paymentOptionTextActive: { color: theme.color.white },
+  paymentPreview: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, padding: 12, marginBottom: 10, borderRadius: 12, backgroundColor: theme.color.paper },
+  paymentPreviewItem: { flexGrow: 1, flexBasis: 90, gap: 4 },
+  paymentPreviewLabel: { color: theme.color.muted, fontSize: 11, fontWeight: '700' },
+  paymentPreviewAmount: { color: theme.color.ink, fontSize: 15, fontWeight: '800' },
+  paymentPreviewReceived: { color: theme.color.green, fontSize: 15, fontWeight: '800' },
+  paymentPreviewPending: { color: theme.color.coral, fontSize: 15, fontWeight: '800' },
+  calculatedValue: { color: theme.color.green, fontSize: 12, fontWeight: '700', marginTop: -10, marginBottom: 10 },
+  compactNoteField: { minHeight: 72, paddingVertical: 8 },
   sectionTitle: { color: theme.color.ink, fontSize: 16, fontWeight: '700' },
   sectionHint: { color: theme.color.muted, fontSize: 13, lineHeight: 19, marginTop: 4 },
   lookupRow: { flexDirection: 'row', alignItems: 'flex-end', gap: 10 },
@@ -557,3 +651,25 @@ const styles = StyleSheet.create({
   savedText: { color: theme.color.muted, fontSize: 13, lineHeight: 19, marginTop: 4 },
   footerNote: { color: theme.color.muted, fontSize: 13, textAlign: 'center' },
 });
+
+function calculateAge(dateOfBirth: string) {
+  const birthIso = goaDateIso(dateOfBirth);
+  const todayIso = goaDateIso(goaDateInput());
+  if (!birthIso || !todayIso) return null;
+  const [birthYear, birthMonth, birthDay] = birthIso.split('-').map(Number);
+  const [currentYear, currentMonth, currentDay] = todayIso.split('-').map(Number);
+  let age = currentYear - birthYear;
+  if (currentMonth < birthMonth || (currentMonth === birthMonth && currentDay < birthDay)) age -= 1;
+  return age >= 0 && age <= 130 ? age : null;
+}
+
+function calculateBmi(height: string, weight: string) {
+  const heightCm = Number(height);
+  const weightKg = Number(weight);
+  if (
+    !height.trim() || !weight.trim()
+    || !Number.isFinite(heightCm) || !Number.isFinite(weightKg)
+    || heightCm <= 0 || heightCm > 300 || weightKg <= 0 || weightKg > 700
+  ) return null;
+  return Math.round((weightKg / ((heightCm / 100) ** 2)) * 10) / 10;
+}

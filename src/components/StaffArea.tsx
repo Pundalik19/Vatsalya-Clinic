@@ -1,24 +1,44 @@
 import { router } from 'expo-router';
-import { CalendarDays, ClipboardPlus, History, LayoutDashboard, LogOut, ReceiptText, Settings2, Stethoscope, UsersRound, WalletCards } from 'lucide-react-native';
-import { useState, type PropsWithChildren } from 'react';
+import { CalendarDays, CalendarOff, ClipboardPlus, History, KeyRound, LayoutDashboard, LogOut, ReceiptText, Settings2, Stethoscope, UsersRound, WalletCards } from 'lucide-react-native';
+import { useEffect, useState, type PropsWithChildren } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { useAuth } from '@/auth/AuthProvider';
 import { AppButton, Notice } from '@/components/ui';
 import { theme } from '@/constants/theme';
-import { isBackendConfigured } from '@/lib/api';
+import { clinicBrand } from '@/constants/clinic-brand';
+import { apiGet, isBackendConfigured } from '@/lib/api';
+import type { ClinicDashboard, ClinicModule, ClinicModulePermissions } from '@/lib/tenant-access';
 
-const navigation = [
+type NavigationItem = {
+  label: string;
+  path: string;
+  icon: typeof LayoutDashboard;
+  module?: ClinicModule;
+  adminOnly?: boolean;
+};
+
+type WorkspaceAccessState = {
+  tenantId: string;
+  modulePermissions: Record<ClinicModule, ClinicModulePermissions> | null;
+  sharedPermissions: ClinicDashboard['sharedPermissions'] | null;
+  error: string | null;
+};
+
+const navigation: NavigationItem[] = [
   { label: 'Overview', path: '/admin/workspace', icon: LayoutDashboard },
-  { label: 'Appointments', path: '/admin/modules/appointments', icon: CalendarDays },
-  { label: 'Patients', path: '/admin/modules/patients', icon: UsersRound },
-  { label: 'Visits', path: '/admin/modules/visits', icon: ClipboardPlus },
-  { label: 'Revenue', path: '/admin/modules/revenue', icon: WalletCards },
-  { label: 'Expenses', path: '/admin/modules/expenses', icon: ReceiptText },
-  { label: 'Seminars', path: '/admin/modules/seminars', icon: CalendarDays },
-  { label: 'Settings', path: '/admin/settings', icon: Settings2 },
-  { label: 'Staff & domains', path: '/admin/team', icon: UsersRound },
+  { label: 'Account & security', path: '/admin/account', icon: KeyRound },
+  { label: 'Appointments', path: '/admin/modules/appointments', icon: CalendarDays, module: 'appointments' },
+  { label: 'Block appointments', path: '/admin/appointment-blocks', icon: CalendarOff, module: 'appointments' },
+  { label: 'Patients', path: '/admin/modules/patients', icon: UsersRound, module: 'patients' },
+  { label: 'Visits', path: '/admin/modules/visits', icon: ClipboardPlus, module: 'visits' },
+  { label: 'Prescriptions', path: '/admin/prescriptions', icon: ClipboardPlus, module: 'prescriptions' },
+  { label: 'Revenue', path: '/admin/modules/revenue', icon: WalletCards, module: 'revenue' },
+  { label: 'Expenses', path: '/admin/modules/expenses', icon: ReceiptText, module: 'expenses' },
+  { label: 'Seminars', path: '/admin/modules/seminars', icon: CalendarDays, module: 'seminars' },
+  { label: 'Settings', path: '/admin/settings', icon: Settings2, adminOnly: true },
+  { label: 'Staff & access', path: '/admin/team', icon: UsersRound, adminOnly: true },
   { label: 'Activity log', path: '/admin/audit', icon: History },
-] as const;
+];
 
 export function StaffArea({
   children,
@@ -31,6 +51,44 @@ export function StaffArea({
   const { session, profile, memberships, activeTenant, loading, selectTenant, signOut: authSignOut } = useAuth();
   const [signingOut, setSigningOut] = useState(false);
   const [signOutError, setSignOutError] = useState<string | null>(null);
+  const [accessState, setAccessState] = useState<WorkspaceAccessState | null>(null);
+  const isAdmin = activeTenant?.role === 'owner' || activeTenant?.role === 'admin';
+  const activeTenantId = activeTenant?.id;
+
+  useEffect(() => {
+    let active = true;
+    if (!requiresTenant || !activeTenantId || isAdmin) {
+      return () => { active = false; };
+    }
+    void apiGet<{
+      permissions?: Record<ClinicModule, ClinicModulePermissions>;
+      counts: Record<ClinicModule, number | null>;
+      sharedPermissions?: ClinicDashboard['sharedPermissions'];
+    }>('mt-dashboard').then((response) => {
+      if (!active) return;
+      const modulePermissions = response.permissions ?? Object.fromEntries(
+        Object.entries(response.counts).map(([module, count]) => [
+          module,
+          { view: count !== null, create: false, update: false, delete: false },
+        ]),
+      ) as Record<ClinicModule, ClinicModulePermissions>;
+      setAccessState({
+        tenantId: activeTenantId,
+        modulePermissions,
+        sharedPermissions: response.sharedPermissions ?? { 'clinics.view': false, 'audit.view': false },
+        error: null,
+      });
+    }).catch((loadError: unknown) => {
+      if (!active) return;
+      setAccessState({
+        tenantId: activeTenantId,
+        modulePermissions: null,
+        sharedPermissions: null,
+        error: loadError instanceof Error ? loadError.message : 'Could not load your workspace access.',
+      });
+    });
+    return () => { active = false; };
+  }, [activeTenantId, isAdmin, requiresTenant]);
 
   const signOut = async () => {
     setSigningOut(true);
@@ -48,7 +106,7 @@ export function StaffArea({
   if (!isBackendConfigured) {
     return (
       <View style={styles.center}>
-        <Notice>Connect the Vatsalya API and its dedicated MySQL database before staff sign in.</Notice>
+        <Notice>Connect the {clinicBrand.appName} API and its dedicated MySQL database before staff sign in.</Notice>
         <AppButton onPress={() => router.push('/login')}>Sign in</AppButton>
       </View>
     );
@@ -69,7 +127,7 @@ export function StaffArea({
     return (
       <View style={styles.center}>
         <Text style={styles.guardTitle}>Set up your clinic workspace</Text>
-        <Text style={styles.guardCopy}>Create the Vatsalya clinic workspace or ask a clinic administrator to add your account.</Text>
+        <Text style={styles.guardCopy}>Create the {clinicBrand.appName} workspace or ask a clinic administrator to add your account.</Text>
         <AppButton onPress={() => router.replace('/admin/setup')}>Set up a clinic</AppButton>
       </View>
     );
@@ -87,9 +145,14 @@ export function StaffArea({
       </View>
     );
   }
-  const visibleNavigation = navigation.filter((item) => item.label !== 'Settings'
-    || activeTenant?.role === 'owner'
-    || activeTenant?.role === 'admin');
+  const tenantAccess = accessState && accessState.tenantId === activeTenantId ? accessState : null;
+  const visibleNavigation = navigation.filter((item) => {
+    if (item.adminOnly && !isAdmin) return false;
+    if (item.module && !isAdmin) return Boolean(tenantAccess?.modulePermissions?.[item.module]?.view);
+    if (item.label === 'Activity log' && !isAdmin) return Boolean(tenantAccess?.sharedPermissions?.['audit.view']);
+    return true;
+  });
+  const accessError = tenantAccess?.error;
 
   return (
     <View style={styles.workspace}>
@@ -97,8 +160,8 @@ export function StaffArea({
         <Pressable onPress={() => router.replace('/')} style={styles.brand}>
           <View style={styles.brandMark}><Stethoscope size={22} color={theme.color.green} /></View>
           <View>
-            <Text style={styles.brandName}>{activeTenant?.name ?? 'Vatsalya Clinic'}</Text>
-            <Text style={styles.brandCaption}>MOTHER & CHILD CARE</Text>
+            <Text style={styles.brandName}>{activeTenant?.name ?? clinicBrand.appName}</Text>
+            <Text style={styles.brandCaption}>{clinicBrand.id === 'dr-tanvi' ? 'OPHTHALMOLOGY' : 'MOTHER & CHILD CARE'}</Text>
           </View>
         </Pressable>
         <View style={styles.topRight}>
@@ -108,7 +171,7 @@ export function StaffArea({
               <Text style={styles.role}>{activeTenant?.role.toUpperCase() ?? profile?.role.toUpperCase()} ACCESS</Text>
             </View>
           ) : null}
-          <Pressable onPress={() => void signOut()} disabled={signingOut} style={styles.signOut}>
+          <Pressable accessibilityRole="button" accessibilityLabel="Sign out" onPress={() => void signOut()} disabled={signingOut} style={styles.signOut}>
             <LogOut size={15} color={theme.color.ink} />
             {!compact ? <Text style={styles.signOutText}>{signingOut ? 'Signing out…' : 'Sign out'}</Text> : null}
           </Pressable>
@@ -135,7 +198,7 @@ export function StaffArea({
               })}
               <View style={styles.sidebarNote}>
                 <Text style={styles.sidebarNoteTitle}>{activeTenant?.name ?? 'Clinic workspace setup'}</Text>
-                <Text style={styles.sidebarNoteText}>Vatsalya clinic data stays within this workspace.</Text>
+                <Text style={styles.sidebarNoteText}>{clinicBrand.appName} data stays within this workspace.</Text>
               </View>
             </ScrollView>
           </View>
@@ -146,8 +209,9 @@ export function StaffArea({
           showsVerticalScrollIndicator
           keyboardShouldPersistTaps="handled"
         >
+          {accessError ? <Notice tone="error">{accessError}</Notice> : null}
           <View style={styles.pageHeading}>
-            <Text style={styles.pageEyebrow}>VATSALYA CLINIC · SECURE STAFF PORTAL</Text>
+            <Text style={styles.pageEyebrow}>{clinicBrand.appName} · SECURE STAFF PORTAL</Text>
             <Text style={styles.pageTitle}>{title}</Text>
           </View>
           {children}
@@ -209,11 +273,11 @@ const styles = StyleSheet.create({
   sidebarNoteText: { color: theme.color.muted, fontSize: 13, lineHeight: 19, marginTop: 5 },
   mainScroll: { flex: 1, minWidth: 0, minHeight: 0, backgroundColor: theme.color.adminBackground },
   content: { flexGrow: 1, minWidth: 0, padding: 28, paddingBottom: 45, maxWidth: 1200, width: '100%', alignSelf: 'center' },
-  contentCompact: { paddingHorizontal: 16, paddingTop: 22, paddingBottom: 150 },
+  contentCompact: { paddingHorizontal: 16, paddingTop: 18, paddingBottom: 88 },
   pageHeading: { marginBottom: 23, gap: 5 },
   pageEyebrow: { color: theme.color.green, fontSize: 11, fontWeight: '800', letterSpacing: 1.4 },
   pageTitle: { color: theme.color.ink, fontSize: 28, fontWeight: '600', letterSpacing: -0.5 },
-  mobileNavContainer: { height: 76, backgroundColor: theme.color.white, borderTopWidth: 1, borderColor: theme.color.line, justifyContent: 'center', zIndex: 10 },
+  mobileNavContainer: { height: 68, backgroundColor: theme.color.white, borderTopWidth: 1, borderColor: theme.color.line, justifyContent: 'center', zIndex: 10 },
   mobileNav: { paddingHorizontal: 8, paddingVertical: 7, gap: 5 },
   mobileNavItem: { minWidth: 70, alignItems: 'center', justifyContent: 'center', gap: 3, paddingHorizontal: 8, paddingVertical: 5, borderRadius: 11 },
   mobileNavItemActive: { backgroundColor: theme.color.ink },

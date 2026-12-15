@@ -12,6 +12,8 @@ function pc_mt_permissions(): array
         'visits.view', 'visits.create', 'visits.update', 'visits.delete',
         'revenue.view', 'revenue.create', 'revenue.update', 'revenue.delete',
         'prescriptions.view', 'prescriptions.create', 'prescriptions.update', 'prescriptions.delete',
+        'prescriptions.master.manage',
+        'reports.view',
         'expenses.view', 'expenses.create', 'expenses.update', 'expenses.delete',
         'seminars.view', 'seminars.create', 'seminars.update', 'seminars.delete',
         'clinics.view', 'audit.view',
@@ -32,6 +34,7 @@ function pc_mt_role_permissions(string $role): array
             'revenue.view', 'revenue.create', 'revenue.update',
             'expenses.view', 'expenses.create',
             'seminars.view', 'seminars.create', 'seminars.update',
+            'reports.view',
         ],
         'receptionist' => [
             'appointments.view', 'appointments.create', 'appointments.update',
@@ -199,6 +202,9 @@ function pc_mt_route(PDO $db, array $config, string $action, string $method): bo
     if (pc_mt_public_route($db, $config, $action, $method)) {
         return true;
     }
+    if (pc_mt_report_route($db, $config, $action, $method)) {
+        return true;
+    }
     if (pc_mt_prescription_route($db, $config, $action, $method)) {
         return true;
     }
@@ -215,7 +221,8 @@ function pc_mt_route(PDO $db, array $config, string $action, string $method): bo
         $tenant = pc_mt_require_permission($db, $user, 'clinics.view');
         if ($method === 'GET') {
             $query = $db->prepare(
-                'SELECT c.id, c.slug, c.name, s.day_of_week, s.session_number, s.opens_at, s.closes_at, s.is_active
+                'SELECT c.id, c.slug, c.name, c.slot_duration_minutes, c.appointments_per_slot,
+                        s.day_of_week, s.session_number, s.opens_at, s.closes_at, s.is_active
                  FROM clinics c
                  LEFT JOIN clinic_schedules s
                    ON s.clinic_id = c.id AND s.tenant_id = c.tenant_id
@@ -231,6 +238,8 @@ function pc_mt_route(PDO $db, array $config, string $action, string $method): bo
                         'id' => $row['id'],
                         'slug' => $slug,
                         'name' => $row['name'],
+                        'slot_duration_minutes' => (int)$row['slot_duration_minutes'],
+                        'appointments_per_slot' => (int)$row['appointments_per_slot'],
                         'schedules' => [],
                     ];
                 }
@@ -252,6 +261,14 @@ function pc_mt_route(PDO $db, array $config, string $action, string $method): bo
             $clinicSlug = strtolower(trim((string)($body['clinic_slug'] ?? '')));
             if (!preg_match('/^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$/', $clinicSlug)) {
                 throw new ApiError('Choose a valid clinic.');
+            }
+            $slotDuration = filter_var($body['slot_duration_minutes'] ?? null, FILTER_VALIDATE_INT);
+            $appointmentsPerSlot = filter_var($body['appointments_per_slot'] ?? null, FILTER_VALIDATE_INT);
+            if (!in_array($slotDuration, [15, 30], true)) {
+                throw new ApiError('Choose a 15- or 30-minute appointment slot.');
+            }
+            if ($appointmentsPerSlot === false || $appointmentsPerSlot < 1 || $appointmentsPerSlot > 100) {
+                throw new ApiError('Choose between 1 and 100 appointments per slot.');
             }
             $schedules = $body['schedules'] ?? null;
             if (!is_array($schedules) || count($schedules) !== 14) {
@@ -288,8 +305,10 @@ function pc_mt_route(PDO $db, array $config, string $action, string $method): bo
                     $openMinutes = $openHour * 60 + $openMinute;
                     $closeMinutes = $closeHour * 60 + $closeMinute;
                     $durationMinutes = $closeMinutes - $openMinutes;
-                    if ($durationMinutes < 30) {
-                        throw new ApiError('The closing time must be at least 30 minutes after opening.');
+                    if ($durationMinutes < $slotDuration || $durationMinutes % $slotDuration !== 0) {
+                        throw new ApiError(
+                            'Each active session must fit complete appointment slots using the selected slot length.',
+                        );
                     }
                 } else {
                     $opensAt = '00:00';
@@ -341,6 +360,10 @@ function pc_mt_route(PDO $db, array $config, string $action, string $method): bo
                 if (!$clinicId) {
                     throw new ApiError('The selected clinic is not available in this workspace.', 404);
                 }
+                $db->prepare(
+                    'UPDATE clinics SET slot_duration_minutes = ?, appointments_per_slot = ?
+                     WHERE id = ? AND tenant_id = ?'
+                )->execute([$slotDuration, $appointmentsPerSlot, $clinicId, $tenant['id']]);
                 $db->prepare('DELETE FROM clinic_schedules WHERE tenant_id = ? AND clinic_id = ?')
                     ->execute([$tenant['id'], $clinicId]);
                 $insert = $db->prepare(
@@ -362,7 +385,7 @@ function pc_mt_route(PDO $db, array $config, string $action, string $method): bo
                     'clinic.schedule_updated',
                     'clinic',
                     (string)$clinicId,
-                    ['schedules'],
+                    ['schedules', 'slot_duration_minutes', 'appointments_per_slot'],
                     $config,
                 );
                 $db->commit();

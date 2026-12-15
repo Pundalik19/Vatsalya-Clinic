@@ -6,7 +6,8 @@ This Expo/React Native and PHP/MySQL project supports two independently branded 
 
 - Vatsalya-branded public clinic pages, appointment information, and a tenant-aware public booking flow.
 - A clinic workspace with owner, admin, doctor, receptionist, and custom roles; server-side permission checks and per-user permission overrides.
-- Admins can grant module-level view, add, edit, and delete rights; the tenant API enforces the same permissions and the workspace reflects them.
+- Admins can grant module-level view, add, edit, and delete rights; prescription dose-master access is a separate grant, and the tenant API enforces each permission.
+- Tenant-scoped, audited reports show appointments by doctor, service, and specialty alongside clinic financial summaries. Public booking collects the same specialty and service selections as staff booking.
 - Tenant-scoped patients, appointments, visits, revenue, expenses, and seminar APIs, with transactional user activity logs.
 - Patient-linked prescriptions, clinic-managed medicine and dose masters, clinician-entered directions, and printable PDF output; prescriptions remain separate from bills and payments.
 - Integer auto-increment IDs for clinics, patients, appointments, visits, revenue entries, expenses, and seminars. `profiles.id` is a numeric display ID; `profiles.user_id` and tenant IDs remain UUIDs for internal references. Tenant workspace screens format numeric patient IDs as `PAT000001` and retain the stored `patient_code` for compatibility.
@@ -29,7 +30,9 @@ The public website can be previewed without an API, but appointment submission r
    - `backend/migrations/20261213_appointment_specialties.sql`
    - `backend/migrations/20261214_clinic_prescriptions.sql`
    - `backend/migrations/20261215_ophthalmology_specialty.sql`
+   - `backend/migrations/20261217_appointment_slot_settings.sql`
    - `backend/migrations/20261217_prescription_templates.sql`
+   - `backend/migrations/20261218_vatsalya_schedule_repair.sql`
 4. Bootstrap the clinic owner using a trusted, private process. Register the owner's account, retrieve its `profiles.user_id`, and verify whether the tenant migration already created its membership. If it did not, add that user to `tenant_memberships` for the seeded Vatsalya tenant with the `owner` role before exposing the app publicly. For example, after replacing the placeholder with the verified profile UUID:
 
    `profiles.id` is the numeric display ID; membership links must use `profiles.user_id` (the UUID). Do not use the display ID in tenant membership SQL.
@@ -49,14 +52,14 @@ The public website can be previewed without an API, but appointment submission r
 5. Copy `backend/api/config.example.php` to `backend/api/config.php`. Set unique Vatsalya database credentials, a high-entropy application key, the API origin, and the allowed website origins. Keep `enabled_legacy_actions` empty and `allow_user_tenant_creation` false (the API denies self-service workspace creation by default).
 6. Publish the `_vatsalya-clinic-verification` TXT record returned by the API, verify the hostname, and separately configure website hosting and HTTPS/TLS. A domain name has not yet been supplied, so no production domain is configured here.
 
-The migrations seed the Vatsalya tenant and Mapusa clinic schedules in the dedicated database. Do not apply `20261216_dr_tanvi_deployment_seed.sql` to the Vatsalya database. The owner membership is intentionally a controlled deployment step. After the owner is bootstrapped, clinic owners and administrators can create staff accounts directly in Staff & access. Share initial passwords privately; staff can change their password in Account & security. Public self-registration does not grant clinic membership or owner access.
+The migrations seed the Vatsalya tenant and Mapusa clinic schedules in the dedicated database. The final schedule repair migration restores the supplied Vatsalya hours if a deployment has no active schedule entries. Do not apply `20261216_dr_tanvi_deployment_seed.sql` to the Vatsalya database. The owner membership is intentionally a controlled deployment step. After the owner is bootstrapped, clinic owners and administrators can create staff accounts directly in Staff & access. Share initial passwords privately; staff can change their password in Account & security. Public self-registration does not grant clinic membership or owner access.
 
 ## Separate Dr Tanvi deployment
 
 The Dr Tanvi profile is a separate deployment, not another clinic inside Vatsalya's database. It shares the application code and workflows but has its own branding, specialty, clinic locations, API credentials, and database. Its web build uses the `/drtanvi` base path, so it can be served from a `drtanvi` folder under the same website domain as Vatsalya.
 
 1. Provision a new empty MySQL database and dedicated database user for Dr Tanvi. Import `backend/database.sql`.
-2. Apply the migrations in order: `20261209_multi_tenant_foundation.sql`, `20261210_tenant_integrity_constraints.sql`, `20261211_public_tenant_booking.sql`, `20261212_profile_display_ids.sql`, `20261213_appointment_specialties.sql`, `20261214_clinic_prescriptions.sql`, `20261215_ophthalmology_specialty.sql`, `20261216_dr_tanvi_deployment_seed.sql`, and `20261217_prescription_templates.sql`. The `20261216` migration is only for this new Dr Tanvi database; it renames the seeded tenant and configures the two clinic locations and their schedules.
+2. Apply the migrations in order: `20261209_multi_tenant_foundation.sql`, `20261210_tenant_integrity_constraints.sql`, `20261211_public_tenant_booking.sql`, `20261212_profile_display_ids.sql`, `20261213_appointment_specialties.sql`, `20261214_clinic_prescriptions.sql`, `20261215_ophthalmology_specialty.sql`, `20261216_dr_tanvi_deployment_seed.sql`, `20261217_appointment_slot_settings.sql`, and `20261217_prescription_templates.sql`. The `20261216` migration is only for this new Dr Tanvi database; it renames the seeded tenant and configures the two clinic locations and their schedules.
 3. Copy `backend/api/config.dr-tanvi.example.php` to `backend/api/config.php` in the dedicated API deployment. Set its database credentials, high-entropy secrets, actual API URL, and allowed website origin. Do not reuse the Vatsalya API configuration or secrets.
 4. Privately create the owner's account, retrieve the matching `profiles.user_id`, then insert or verify an `owner` membership against tenant slug `dr-tanvis-eye-care`. For example, after replacing the placeholder with the verified profile UUID:
 
@@ -137,6 +140,6 @@ php backend/tests/dr_tanvi_seed_test.php
 ## Production launch blockers
 
 - Select and configure the clinic's domain, DNS, hosting, HTTPS/TLS, API endpoint, database, secrets, and Android signing/build profile.
-- Complete tenant-safe implementations and end-to-end tests for any inherited reports, attachments, exports, email/background jobs, and other screens before enabling those legacy routes.
+- Keep inherited reports, attachments, exports, email/background jobs, and other legacy routes disabled until each is replaced with a tenant-scoped, permission-checked, audited implementation.
 - Review consent and privacy wording with the clinic; configure secure backups, restore drills, monitoring, and incident response.
 - Run staging acceptance using synthetic patient data and verify staff permissions, audit logs, booking concurrency, and Android behavior before using real patient data.

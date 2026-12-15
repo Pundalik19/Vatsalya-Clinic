@@ -15,7 +15,8 @@ $db = new PDO($dsn, $username, $password, [
 ]);
 
 $query = $db->prepare(
-    'SELECT t.id AS tenant_id, c.id AS clinic_id, c.name, c.address, c.phone
+    'SELECT t.id AS tenant_id, c.id AS clinic_id, c.name, c.address, c.phone,
+            c.slot_duration_minutes, c.appointments_per_slot
      FROM tenants t
      JOIN clinics c ON c.tenant_id = t.id
      WHERE t.slug = ? AND c.slug = ?'
@@ -27,8 +28,10 @@ if (
     || $clinic['name'] !== 'Vatsalya Mother and Child Care Clinic'
     || $clinic['address'] !== 'Office 10, Third Floor, Buildmore Business Park, Ximer, near Navtara, Khorlim, Mapusa, Goa 403507'
     || $clinic['phone'] !== '+91 98344 60085'
+    || (int)$clinic['slot_duration_minutes'] !== 30
+    || (int)$clinic['appointments_per_slot'] !== 2
 ) {
-    throw new RuntimeException('The Vatsalya tenant and Mapusa clinic seed is missing or incorrect.');
+    throw new RuntimeException('The Vatsalya tenant, Mapusa clinic, or default appointment settings are incorrect.');
 }
 
 $scheduleQuery = $db->prepare(

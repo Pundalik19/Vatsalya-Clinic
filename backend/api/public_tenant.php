@@ -1,18 +1,31 @@
 <?php
 declare(strict_types=1);
 
-function pc_mt_public_tenant(PDO $db): array
+function pc_mt_public_tenant_by_slug(PDO $db, string $tenantSlug): ?array
 {
-    $tenant = pc_mt_resolve_domain($db);
+    if (!preg_match('/^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/', $tenantSlug)) {
+        return null;
+    }
+    $query = $db->prepare(
+        'SELECT id, slug, name FROM tenants WHERE slug = ? AND is_active = 1 LIMIT 1'
+    );
+    $query->execute([$tenantSlug]);
+    $tenant = $query->fetch();
+    return $tenant ?: null;
+}
+
+function pc_mt_public_tenant(PDO $db, string $tenantSlug = ''): array
+{
+    $tenant = pc_mt_resolve_domain($db) ?? pc_mt_public_tenant_by_slug($db, $tenantSlug);
     if (!$tenant) {
         throw new ApiError('This clinic website is not available on this domain.', 404);
     }
     return $tenant;
 }
 
-function pc_mt_public_context(PDO $db, array $config): never
+function pc_mt_public_context(PDO $db, array $config, string $tenantSlug = ''): never
 {
-    $tenant = pc_mt_resolve_domain($db);
+    $tenant = pc_mt_resolve_domain($db) ?? pc_mt_public_tenant_by_slug($db, $tenantSlug);
     if (!$tenant) {
         pc_json(['tenant' => null, 'clinics' => []]);
     }
@@ -20,7 +33,8 @@ function pc_mt_public_context(PDO $db, array $config): never
 
     $query = $db->prepare(
         'SELECT c.id, c.slug, c.name, c.address, c.phone, c.map_url,
-                s.day_of_week, s.opens_at, s.closes_at, s.is_active
+                c.slot_duration_minutes, c.appointments_per_slot,
+                s.day_of_week, s.session_number, s.opens_at, s.closes_at, s.is_active
          FROM clinics c
          LEFT JOIN clinic_schedules s
            ON s.clinic_id = c.id AND s.tenant_id = c.tenant_id
@@ -39,6 +53,8 @@ function pc_mt_public_context(PDO $db, array $config): never
                 'address' => $row['address'],
                 'phone' => $row['phone'],
                 'map_url' => $row['map_url'],
+                'slot_duration_minutes' => (int)$row['slot_duration_minutes'],
+                'appointments_per_slot' => (int)$row['appointments_per_slot'],
                 'schedules' => [],
             ];
         }
@@ -48,6 +64,7 @@ function pc_mt_public_context(PDO $db, array $config): never
                 'opens_at' => substr((string)$row['opens_at'], 0, 5),
                 'closes_at' => substr((string)$row['closes_at'], 0, 5),
                 'is_active' => (bool)$row['is_active'],
+                'session_number' => (int)$row['session_number'],
             ];
         }
     }
@@ -104,12 +121,19 @@ function pc_mt_public_rate_limit(
 function pc_mt_public_slots(PDO $db, array $tenant, string $clinicSlug, string $dateValue): never
 {
     $clinicQuery = $db->prepare(
-        'SELECT id FROM clinics WHERE tenant_id = ? AND slug = ? AND is_active = 1'
+        'SELECT id, slot_duration_minutes, appointments_per_slot
+         FROM clinics WHERE tenant_id = ? AND slug = ? AND is_active = 1'
     );
     $clinicQuery->execute([$tenant['id'], $clinicSlug]);
-    $clinicId = $clinicQuery->fetchColumn();
-    if (!$clinicId) {
+    $clinic = $clinicQuery->fetch();
+    if (!$clinic) {
         throw new ApiError('This clinic is not available for online booking.', 404);
+    }
+    $clinicId = (string)$clinic['id'];
+    $slotMinutes = (int)$clinic['slot_duration_minutes'];
+    $slotCapacity = (int)$clinic['appointments_per_slot'];
+    if (!in_array($slotMinutes, [15, 30], true) || $slotCapacity < 1 || $slotCapacity > 100) {
+        throw new ApiError('The clinic appointment settings are invalid. Please contact the clinic.', 503);
     }
 
     $zone = new DateTimeZone('Asia/Kolkata');
@@ -131,41 +155,72 @@ function pc_mt_public_slots(PDO $db, array $tenant, string $clinicSlug, string $
          ORDER BY opens_at'
     );
     $scheduleQuery->execute([$tenant['id'], $clinicId, (int)$date->format('N')]);
+    $schedules = $scheduleQuery->fetchAll();
+    $dayStartUtc = $date->setTime(0, 0)->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s');
+    $dayEndUtc = $date->modify('+1 day')->setTime(0, 0)->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s');
+    $appointmentsQuery = $db->prepare(
+        "SELECT appointment_at, COUNT(*) AS booked
+         FROM appointments
+         WHERE tenant_id = ? AND clinic_id = ? AND appointment_at >= ? AND appointment_at < ?
+           AND status IN ('confirmed', 'completed', 'no_show')
+         GROUP BY appointment_at"
+    );
+    $appointmentsQuery->execute([$tenant['id'], $clinicId, $dayStartUtc, $dayEndUtc]);
+    $bookedBySlot = [];
+    foreach ($appointmentsQuery->fetchAll() as $row) {
+        $appointment = (new DateTimeImmutable((string)$row['appointment_at'], new DateTimeZone('UTC')))
+            ->setTimezone($zone);
+        foreach ($schedules as $schedule) {
+            $sessionStart = new DateTimeImmutable(
+                $date->format('Y-m-d') . ' ' . $schedule['opens_at'],
+                $zone,
+            );
+            $sessionEnd = new DateTimeImmutable(
+                $date->format('Y-m-d') . ' ' . $schedule['closes_at'],
+                $zone,
+            );
+            if ($appointment < $sessionStart || $appointment >= $sessionEnd) {
+                continue;
+            }
+            $offset = ($appointment->getTimestamp() - $sessionStart->getTimestamp()) / 60;
+            $slotStart = $sessionStart->modify('+' . (intdiv((int)$offset, $slotMinutes) * $slotMinutes) . ' minutes');
+            $key = $slotStart->format('Y-m-d H:i:s');
+            $bookedBySlot[$key] = ($bookedBySlot[$key] ?? 0) + (int)$row['booked'];
+            break;
+        }
+    }
+    $blocksQuery = $db->prepare(
+        'SELECT starts_at, ends_at FROM appointment_blocks
+         WHERE tenant_id = ? AND (clinic_id = ? OR clinic_id IS NULL)
+           AND starts_at < ? AND ends_at > ?'
+    );
+    $blocksQuery->execute([$tenant['id'], $clinicId, $dayEndUtc, $dayStartUtc]);
+    $blocks = $blocksQuery->fetchAll();
     $slots = [];
     $now = new DateTimeImmutable('now', $zone);
-    foreach ($scheduleQuery->fetchAll() as $schedule) {
+    foreach ($schedules as $schedule) {
         $start = new DateTimeImmutable($date->format('Y-m-d') . ' ' . $schedule['opens_at'], $zone);
         $close = new DateTimeImmutable($date->format('Y-m-d') . ' ' . $schedule['closes_at'], $zone);
-        $minutesToNextSlot = (30 - ((int)$start->format('i') % 30)) % 30;
-        if ($minutesToNextSlot > 0) {
-            $start = $start->modify("+{$minutesToNextSlot} minutes");
-            $start = $start->setTime((int)$start->format('H'), (int)$start->format('i'));
-        }
-        while ($start->modify('+30 minutes') <= $close) {
-            $end = $start->modify('+30 minutes');
+        while ($start->modify("+{$slotMinutes} minutes") <= $close) {
+            $end = $start->modify("+{$slotMinutes} minutes");
             if ($start > $now) {
                 $startUtc = $start->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s');
                 $endUtc = $end->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s');
-                $blocked = $db->prepare(
-                    'SELECT 1 FROM appointment_blocks
-                     WHERE tenant_id = ? AND (clinic_id = ? OR clinic_id IS NULL)
-                       AND starts_at < ? AND ends_at > ? LIMIT 1'
-                );
-                $blocked->execute([$tenant['id'], $clinicId, $endUtc, $startUtc]);
-                $isBlocked = (bool)$blocked->fetchColumn();
-                $count = $db->prepare(
-                    "SELECT COUNT(*) FROM appointments
-                     WHERE tenant_id = ? AND clinic_id = ? AND appointment_at >= ? AND appointment_at < ?
-                       AND status IN ('confirmed', 'completed', 'no_show')"
-                );
-                $count->execute([$tenant['id'], $clinicId, $startUtc, $endUtc]);
-                $booked = (int)$count->fetchColumn();
+                $isBlocked = false;
+                foreach ($blocks as $block) {
+                    if ($block['starts_at'] < $endUtc && $block['ends_at'] > $startUtc) {
+                        $isBlocked = true;
+                        break;
+                    }
+                }
+                $booked = (int)($bookedBySlot[$start->format('Y-m-d H:i:s')] ?? 0);
                 $slots[] = [
                     'appointment_at' => $startUtc,
                     'start' => $start->format('g:i A'),
                     'end' => $end->format('g:i A'),
                     'booked' => $booked,
-                    'available' => $isBlocked ? 0 : max(0, 2 - $booked),
+                    'capacity' => $slotCapacity,
+                    'available' => $isBlocked ? 0 : max(0, $slotCapacity - $booked),
                     'blocked' => $isBlocked,
                 ];
             }
@@ -209,6 +264,10 @@ function pc_mt_create_public_booking(
     if (!in_array($serviceType, ['OPD', 'ENDOSCOPY', 'MINOR_S1', 'MAJOR_S2'], true)) {
         throw new ApiError('Select one of the available appointment services.');
     }
+    $specialty = trim((string)($body['specialty'] ?? ''));
+    if (!in_array($specialty, ['gynecologist', 'pediatrician', 'ophthalmologist'], true)) {
+        throw new ApiError('Select one of the available clinic specialties.');
+    }
     $consent = filter_var($body['consent'] ?? null, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
     if ($consent !== true) {
         throw new ApiError('Please confirm the privacy notice before submitting a booking.');
@@ -250,24 +309,26 @@ function pc_mt_create_public_booking(
     $appointmentUtc = $appointment->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s');
     $startUtc = $appointment->setTime((int)$appointment->format('H'), (int)$appointment->format('i'), 0)
         ->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s');
-    if (
-        $appointment->format('s') !== '00'
-        || $appointment->format('u') !== '000000'
-        || !in_array((int)$appointment->format('i'), [0, 30], true)
-    ) {
-        throw new ApiError('Choose an available 30-minute appointment time.');
+    if ($appointment->format('s') !== '00' || $appointment->format('u') !== '000000') {
+        throw new ApiError('Choose an available appointment time.');
     }
 
     $db->beginTransaction();
     try {
         $clinicQuery = $db->prepare(
-            'SELECT id FROM clinics
+            'SELECT id, slot_duration_minutes, appointments_per_slot FROM clinics
              WHERE tenant_id = ? AND slug = ? AND is_active = 1 FOR UPDATE'
         );
         $clinicQuery->execute([$tenant['id'], $clinicSlug]);
-        $clinicId = $clinicQuery->fetchColumn();
-        if (!$clinicId) {
+        $clinic = $clinicQuery->fetch();
+        if (!$clinic) {
             throw new ApiError('This clinic is not available for online booking.', 404);
+        }
+        $clinicId = (string)$clinic['id'];
+        $slotMinutes = (int)$clinic['slot_duration_minutes'];
+        $slotCapacity = (int)$clinic['appointments_per_slot'];
+        if (!in_array($slotMinutes, [15, 30], true) || $slotCapacity < 1 || $slotCapacity > 100) {
+            throw new ApiError('The clinic appointment settings are invalid. Please contact the clinic.', 503);
         }
 
         $schedule = $db->prepare(
@@ -276,7 +337,7 @@ function pc_mt_create_public_booking(
                AND opens_at <= ? AND closes_at >= ? LIMIT 1'
         );
         $localStart = $appointment->setTime((int)$appointment->format('H'), (int)$appointment->format('i'), 0);
-        $localEnd = $localStart->modify('+30 minutes');
+        $localEnd = $localStart->modify("+{$slotMinutes} minutes");
         $schedule->execute([
             $tenant['id'],
             $clinicId,
@@ -284,8 +345,15 @@ function pc_mt_create_public_booking(
             $localStart->format('H:i:s'),
             $localEnd->format('H:i:s'),
         ]);
-        if (!$schedule->fetch()) {
+        $scheduleRow = $schedule->fetch();
+        if (!$scheduleRow) {
             throw new ApiError('This clinic is not scheduled for the selected day or time.', 409);
+        }
+        [$openHour, $openMinute] = array_map('intval', explode(':', substr((string)$scheduleRow['opens_at'], 0, 5)));
+        $minutesFromOpen = ((int)$localStart->format('H') * 60 + (int)$localStart->format('i'))
+            - ($openHour * 60 + $openMinute);
+        if ($minutesFromOpen < 0 || $minutesFromOpen % $slotMinutes !== 0) {
+            throw new ApiError("Choose a clinic's {$slotMinutes}-minute appointment slot.", 409);
         }
         $endUtc = $localEnd->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s');
         $blocked = $db->prepare(
@@ -303,7 +371,7 @@ function pc_mt_create_public_booking(
                AND status IN ('confirmed', 'completed', 'no_show')"
         );
         $count->execute([$tenant['id'], $clinicId, $startUtc, $endUtc]);
-        if ((int)$count->fetchColumn() >= 2) {
+        if ((int)$count->fetchColumn() >= $slotCapacity) {
             throw new ApiError('This appointment time is full. Please choose another time.', 409);
         }
 
@@ -332,11 +400,11 @@ function pc_mt_create_public_booking(
 
         $db->prepare(
             'INSERT INTO appointments
-             (tenant_id, clinic_id, patient_id, created_by, appointment_at, service_type,
+             (tenant_id, clinic_id, patient_id, created_by, appointment_at, service_type, specialty,
               public_booking_consent_at, public_booking_consent_version)
-             VALUES (?, ?, ?, NULL, ?, ?, UTC_TIMESTAMP(), ?)'
+             VALUES (?, ?, ?, NULL, ?, ?, ?, UTC_TIMESTAMP(), ?)'
         )->execute([
-            $tenant['id'], $clinicId, $patientId, $appointmentUtc, $serviceType, 'booking-v1',
+            $tenant['id'], $clinicId, $patientId, $appointmentUtc, $serviceType, $specialty, 'booking-v1',
         ]);
         $appointmentId = (string)$db->lastInsertId();
 
@@ -361,10 +429,10 @@ function pc_mt_create_public_booking(
 function pc_mt_public_route(PDO $db, array $config, string $action, string $method): bool
 {
     if ($action === 'tenant-context' && $method === 'GET') {
-        pc_mt_public_context($db, $config);
+        pc_mt_public_context($db, $config, trim((string)($_GET['tenant_slug'] ?? '')));
     }
     if ($action === 'public-appointment-slots' && $method === 'GET') {
-        $tenant = pc_mt_public_tenant($db);
+        $tenant = pc_mt_public_tenant($db, trim((string)($_GET['tenant_slug'] ?? '')));
         pc_mt_public_rate_limit($db, $tenant, $config, 'slots', 60, 900);
         pc_mt_public_slots(
             $db,
@@ -374,9 +442,11 @@ function pc_mt_public_route(PDO $db, array $config, string $action, string $meth
         );
     }
     if ($action === 'public-appointment-booking' && $method === 'POST') {
-        $tenant = pc_mt_public_tenant($db);
+        $body = pc_body();
+        $tenantSlug = trim((string)($body['tenant_slug'] ?? $_GET['tenant_slug'] ?? ''));
+        $tenant = pc_mt_public_tenant($db, $tenantSlug);
         pc_mt_public_rate_limit($db, $tenant, $config, 'booking', 5, 3600);
-        pc_mt_create_public_booking($db, $tenant, $config, pc_body());
+        pc_mt_create_public_booking($db, $tenant, $config, $body);
     }
     return false;
 }

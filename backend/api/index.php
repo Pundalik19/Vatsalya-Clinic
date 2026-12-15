@@ -17,6 +17,8 @@ function pc_json(array $payload, int $status = 200): never
 {
     http_response_code($status);
     header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    header('Pragma: no-cache');
     echo json_encode(pc_json_normalize_ids($payload), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
     exit;
 }
@@ -3369,6 +3371,26 @@ try {
             );
             $domainQuery->execute([strtolower($originHost)]);
             $originAllowed = (bool)$domainQuery->fetchColumn();
+        }
+        if (!$originAllowed && $originScheme === 'https' && is_string($originHost) && $originPort === null) {
+            $publicActionMethods = [
+                'tenant-context' => ['GET'],
+                'public-appointment-slots' => ['GET'],
+                'public-appointment-booking' => ['POST'],
+            ];
+            $action = (string)($_GET['action'] ?? '');
+            $method = strtoupper((string)(
+                $_SERVER['HTTP_ACCESS_CONTROL_REQUEST_METHOD']
+                ?? $_SERVER['REQUEST_METHOD']
+                ?? 'GET'
+            ));
+            $tenantSlug = trim((string)($_GET['tenant_slug'] ?? ''));
+            if (
+                in_array($method, $publicActionMethods[$action] ?? [], true)
+                && pc_mt_public_tenant_by_slug($db, $tenantSlug) !== null
+            ) {
+                $originAllowed = true;
+            }
         }
     }
     if ($origin !== '' && !$originAllowed) {

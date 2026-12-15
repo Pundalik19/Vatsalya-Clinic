@@ -7,7 +7,7 @@ import { DateTimeField } from '@/components/DateTimeField';
 import { theme } from '@/constants/theme';
 import { formatDateDisplay, formatTimeDisplay, goaAppointmentIso } from '@/lib/dates';
 import { apiDelete, apiGet, apiPost } from '@/lib/api';
-import { scheduleDays, scheduleHours, type PublicClinicSchedule } from '@/lib/clinic-schedules';
+import { scheduleWeekLines, type PublicClinicSchedule } from '@/lib/clinic-schedules';
 import type { ClinicDashboard } from '@/lib/tenant-access';
 
 type Block = { id: string; clinic_name: string | null; starts_at: string; ends_at: string; reason: string | null };
@@ -29,13 +29,12 @@ export default function AppointmentBlocksScreen() {
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const selectedClinic = clinicSchedules.find((item) => item.slug === clinic);
-  const selectedSchedules = (clinic
-    ? selectedClinic?.schedules ?? []
-    : clinicSchedules.flatMap((item) => item.schedules)
-  ).filter((schedule) => schedule.is_active);
-  const scheduleDayLabel = [...new Set(scheduleDays(selectedSchedules))].join(' · ') || 'No active clinic days';
-  const scheduleHourLabel = scheduleHours(selectedSchedules) || 'No active clinic hours';
-  const scheduleLabel = `${selectedClinic?.name ?? 'All clinics'}: ${scheduleDayLabel} · ${scheduleHourLabel}`;
+  const scheduleSummary = selectedClinic
+    ? scheduleWeekLines(selectedClinic.schedules).join('\n')
+    : clinicSchedules.map((item) => `${item.name}\n${scheduleWeekLines(item.schedules).join('\n')}`).join('\n\n');
+  const slotSettingsSummary = selectedClinic
+    ? `${selectedClinic.slot_duration_minutes ?? 30}-minute slots · ${selectedClinic.appointments_per_slot ?? 2} appointments per slot`
+    : clinicSchedules.map((item) => `${item.name}: ${item.slot_duration_minutes ?? 30} min · ${item.appointments_per_slot ?? 2}/slot`).join(' · ');
   const availableDates = (() => {
     const dates: Date[] = [];
     const today = new Date();
@@ -89,7 +88,7 @@ export default function AppointmentBlocksScreen() {
     setScheduleError(null);
     try {
       const { clinics: rows } = await apiGet<{ clinics: DatabaseClinicSchedule[] }>('tenant-clinic-schedules');
-      setClinicSchedules(rows.filter((item) => item.schedules.some((schedule) => schedule.is_active)));
+      setClinicSchedules(rows);
     } catch (loadError) {
       setScheduleError(loadError instanceof Error ? loadError.message : 'Could not load clinic schedules.');
     } finally {
@@ -135,10 +134,12 @@ export default function AppointmentBlocksScreen() {
           <View style={styles.heading}><View style={styles.icon}><CalendarOff size={18} color={theme.color.coral} /></View><View style={styles.copy}><Text style={styles.title}>Doctor unavailable</Text><Text style={styles.text}>Block a short period for vacation, emergencies, or clinic-specific unavailability. Existing appointments stay unchanged.</Text></View></View>
           <Text style={styles.label}>Apply to</Text>
           <View style={styles.choices}>{[{ id: '', name: 'All clinics' }, ...clinicSchedules.map((item) => ({ id: item.slug, name: item.name }))].map((item) => <Pressable key={item.id} onPress={() => setClinic(item.id)} style={[styles.choice, clinic === item.id && styles.choiceActive]}><Text style={[styles.choiceText, clinic === item.id && styles.choiceTextActive]}>{item.name}</Text></Pressable>)}</View>
-          <Text style={styles.label}>{scheduleLabel}</Text>
+          <Text style={styles.label}>Weekly clinic hours</Text>
+          <Text style={styles.scheduleSummary}>{scheduleSummary || 'No active clinic hours'}</Text>
+          <Text style={styles.rangeHint}>{slotSettingsSummary}</Text>
           {scheduleLoading ? <Text style={styles.rangeHint}>Loading clinic schedules from the database…</Text> : null}
           {scheduleError ? <Notice tone="error">{scheduleError}</Notice> : null}
-          {!scheduleLoading && !scheduleError && clinicSchedules.length === 0 ? <Notice tone="error">No active clinic schedules are configured.</Notice> : null}
+          {!scheduleLoading && !scheduleError && !clinicSchedules.some((item) => item.schedules.some((schedule) => schedule.is_active)) ? <Notice tone="error">No active clinic schedules are configured. Restore the clinic hours in Settings before blocking appointment times.</Notice> : null}
           <Text style={styles.rangeLabel}>Block from</Text>
           <View style={styles.dateChoices}>{availableDates.map((candidate) => {
             const value = dateValue(candidate);
@@ -175,6 +176,7 @@ const styles = StyleSheet.create({
   choiceActive: { backgroundColor: theme.color.ink, borderColor: theme.color.ink }, choiceText: { color: theme.color.ink, fontSize: 11, fontWeight: '700' }, choiceTextActive: { color: theme.color.white },
   rangeLabel: { color: theme.color.ink, fontSize: 12, fontWeight: '800', marginTop: 4 },
   rangeHint: { color: theme.color.muted, fontSize: 12, lineHeight: 18 },
+  scheduleSummary: { color: theme.color.inkSoft, fontSize: 12, lineHeight: 19, fontWeight: '600' },
   dateChoices: { flexDirection: 'row', flexWrap: 'wrap', gap: 7 },
   dateChoice: { minWidth: 84, borderWidth: 1, borderColor: theme.color.line, borderRadius: 10, paddingVertical: 8, paddingHorizontal: 8, alignItems: 'center' },
   dateChoiceActive: { backgroundColor: theme.color.ink, borderColor: theme.color.ink },

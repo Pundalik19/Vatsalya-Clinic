@@ -2,7 +2,7 @@ import { Save, Settings2 } from 'lucide-react-native';
 import { useCallback, useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { StaffArea } from '@/components/StaffArea';
-import { AppButton, Card, Notice } from '@/components/ui';
+import { AppButton, Card, Field, Notice } from '@/components/ui';
 import { DateTimeField } from '@/components/DateTimeField';
 import { theme } from '@/constants/theme';
 import { apiGet, apiPut } from '@/lib/api';
@@ -15,7 +15,13 @@ type ScheduleEntry = {
   is_active: boolean;
 };
 
-type ClinicSchedule = { slug: string; name: string; schedules: ScheduleEntry[] };
+type ClinicSchedule = {
+  slug: string;
+  name: string;
+  slot_duration_minutes: number;
+  appointments_per_slot: number;
+  schedules: ScheduleEntry[];
+};
 const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
 function displayTime(value: string) {
@@ -47,6 +53,8 @@ export default function ClinicSettingsScreen() {
       const { clinics: rows } = await apiGet<{ clinics: ClinicSchedule[] }>('tenant-clinic-schedules');
       setClinics(rows.map((clinic) => ({
         ...clinic,
+        slot_duration_minutes: Number(clinic.slot_duration_minutes ?? 30),
+        appointments_per_slot: Number(clinic.appointments_per_slot ?? 2),
         schedules: weekdays.flatMap((_, index) => [1, 2].map((sessionNumber) => (
           clinic.schedules.find((item) => item.day_of_week === index + 1 && item.session_number === sessionNumber) ?? {
             day_of_week: index + 1,
@@ -87,8 +95,22 @@ export default function ClinicSettingsScreen() {
       }));
   };
 
+  const updateClinicSettings = (slug: string, patch: Partial<Pick<ClinicSchedule, 'slot_duration_minutes' | 'appointments_per_slot'>>) => {
+    setClinics((current) => current.map((clinic) => clinic.slug === slug ? { ...clinic, ...patch } : clinic));
+  };
+
   const saveSchedule = async (clinic: ClinicSchedule) => {
     const active = clinic.schedules.filter((entry) => entry.is_active);
+    if (![15, 30].includes(clinic.slot_duration_minutes)) {
+      setError(`${clinic.name}: choose a 15- or 30-minute slot length.`);
+      setSuccess(null);
+      return;
+    }
+    if (!Number.isInteger(clinic.appointments_per_slot) || clinic.appointments_per_slot < 1 || clinic.appointments_per_slot > 100) {
+      setError(`${clinic.name}: appointments per slot must be between 1 and 100.`);
+      setSuccess(null);
+      return;
+    }
     if (active.some((entry) => !entry.opens_at || !entry.closes_at)) {
       setError(`${clinic.name}: choose both opening and closing times for every active day.`);
       setSuccess(null);
@@ -100,6 +122,8 @@ export default function ClinicSettingsScreen() {
     try {
       await apiPut('tenant-clinic-schedules', {
         clinic_slug: clinic.slug,
+        slot_duration_minutes: clinic.slot_duration_minutes,
+        appointments_per_slot: clinic.appointments_per_slot,
         schedules: clinic.schedules.map((entry) => ({
           ...entry,
           opens_at: apiTime(entry.opens_at),
@@ -121,7 +145,7 @@ export default function ClinicSettingsScreen() {
           <View style={styles.introIcon}><Settings2 size={18} color={theme.color.green} /></View>
           <View style={styles.introCopy}>
             <Text style={styles.introTitle}>Manage clinic availability</Text>
-            <Text style={styles.introText}>Set up to two appointment sessions per day. Each active session creates 30-minute slots. Only clinic owners and administrators can change these settings.</Text>
+            <Text style={styles.introText}>Set clinic hours, choose 15- or 30-minute slots, and control how many appointments fit each slot. Public booking and clinic appointment tools use these settings.</Text>
           </View>
         </Card>
         {error ? <Notice tone="error">{error}</Notice> : null}
@@ -131,7 +155,34 @@ export default function ClinicSettingsScreen() {
         {clinics.map((clinic) => (
           <Card key={clinic.slug} style={styles.card}>
             <Text style={styles.clinicName}>{clinic.name}</Text>
-            <Text style={styles.cardHint}>Appointments are offered in 30-minute slots. Session hours must span at least one slot and cannot overlap.</Text>
+            <Text style={styles.cardHint}>Session hours must contain complete slots and cannot overlap. Only clinic owners and administrators can change these settings.</Text>
+            <View style={styles.settingsRow}>
+              <View style={styles.settingGroup}>
+                <Text style={styles.settingLabel}>Appointment slot length</Text>
+                <View style={styles.slotOptions}>
+                  {[15, 30].map((minutes) => (
+                    <Pressable
+                      accessibilityRole="radio"
+                      accessibilityState={{ selected: clinic.slot_duration_minutes === minutes }}
+                      key={minutes}
+                      onPress={() => updateClinicSettings(clinic.slug, { slot_duration_minutes: minutes })}
+                      style={[styles.slotOption, clinic.slot_duration_minutes === minutes && styles.slotOptionActive]}
+                    >
+                      <Text style={[styles.slotOptionText, clinic.slot_duration_minutes === minutes && styles.slotOptionTextActive]}>{minutes} minutes</Text>
+                    </Pressable>
+                  ))}
+                </View>
+              </View>
+              <View style={styles.capacityField}>
+                <Field
+                  label="Appointments per slot"
+                  value={String(clinic.appointments_per_slot)}
+                  onChangeText={(value) => updateClinicSettings(clinic.slug, { appointments_per_slot: value.trim() ? Number(value) : 0 })}
+                  keyboardType="number-pad"
+                  maxLength={3}
+                />
+              </View>
+            </View>
             {clinic.schedules.map((entry) => (
               <View key={`${entry.day_of_week}-${entry.session_number}`} style={styles.scheduleRow}>
                 <View style={styles.dayLabel}>
@@ -175,6 +226,15 @@ const styles = StyleSheet.create({
   card: { padding: 18 },
   clinicName: { color: theme.color.ink, fontSize: 18, fontWeight: '800', marginBottom: 12 },
   cardHint: { color: theme.color.muted, fontSize: 14, lineHeight: 20, marginBottom: 14 },
+  settingsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 16, alignItems: 'flex-end', marginBottom: 16 },
+  settingGroup: { gap: 8 },
+  settingLabel: { color: theme.color.ink, fontSize: 13, fontWeight: '700' },
+  slotOptions: { flexDirection: 'row', gap: 8 },
+  slotOption: { minHeight: 42, justifyContent: 'center', paddingHorizontal: 13, borderRadius: 11, borderWidth: 1, borderColor: theme.color.line },
+  slotOptionActive: { backgroundColor: theme.color.ink, borderColor: theme.color.ink },
+  slotOptionText: { color: theme.color.ink, fontSize: 13, fontWeight: '700' },
+  slotOptionTextActive: { color: theme.color.white },
+  capacityField: { flex: 1, minWidth: 180, maxWidth: 280 },
   scheduleRow: { flexDirection: 'row', alignItems: 'flex-end', gap: 10, marginBottom: 8, flexWrap: 'wrap' },
   dayLabel: { width: 110, gap: 3, paddingBottom: 8 },
   dayName: { color: theme.color.ink, fontWeight: '700' },

@@ -1,15 +1,19 @@
 import { FileDown } from 'lucide-react-native';
 import { useLocalSearchParams } from 'expo-router';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import QRCode from 'react-native-qrcode-svg';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Platform, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import type Svg from 'react-native-svg';
 import { StaffArea } from '@/components/StaffArea';
 import { AppButton, Card, Field, Notice } from '@/components/ui';
 import { theme } from '@/constants/theme';
 import { clinicBrand } from '@/constants/clinic-brand';
-import { formatDateDisplay, formatDateTimeDisplay } from '@/lib/dates';
+import { formatDateTimeDisplay } from '@/lib/dates';
 import { apiDelete, apiGet, apiPost, apiPut } from '@/lib/api';
 import { formatPatientDisplayId, type ClinicDashboard } from '@/lib/tenant-access';
 import { printHtmlDocument } from '@/lib/print-document';
+import { prescriptionHtml, type PrescriptionDocument } from '@/lib/prescription-document';
+import { qrCodeDataUri } from '@/lib/qr-code';
 
 type Patient = {
   id: string;
@@ -26,30 +30,7 @@ type Medicine = {
   dosage_form: string;
   doses: { id: string; label: string }[];
 };
-type PrescriptionItem = {
-  medicine_name: string;
-  strength: string;
-  dosage_form: string;
-  dose_label: string;
-  frequency: string;
-  duration: string;
-  instructions: string;
-};
-type Prescription = {
-  id: string;
-  patient_id: string;
-  patient_name: string;
-  patient_code: string;
-  date_of_birth: string | null;
-  clinic_id: string;
-  clinic_name: string;
-  visit_id: string | null;
-  prescribed_at: string;
-  prescriber_name: string | null;
-  diagnosis: string;
-  notes: string;
-  items: PrescriptionItem[];
-};
+type Prescription = PrescriptionDocument;
 type DraftItem = {
   medicine_id: string;
   dose_id: string;
@@ -70,16 +51,6 @@ type PrescriptionTemplate = {
   })[];
 };
 
-function escapeHtml(value: string) {
-  return value.replace(/[&<>"']/g, (character) => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;',
-  })[character] ?? character);
-}
-
 function confirmAction(title: string, message: string, onConfirm: () => void) {
   if (Platform.OS === 'web' && typeof window !== 'undefined') {
     if (window.confirm(`${title}\n\n${message}`)) onConfirm();
@@ -89,39 +60,6 @@ function confirmAction(title: string, message: string, onConfirm: () => void) {
     { text: 'Cancel', style: 'cancel' },
     { text: 'Continue', style: 'destructive', onPress: onConfirm },
   ]);
-}
-
-function prescriptionHtml(prescription: Prescription) {
-  const items = prescription.items.map((item, index) => `
-    <tr>
-      <td>${index + 1}</td>
-      <td><strong>${escapeHtml(item.medicine_name)}</strong>${item.strength ? `<div>${escapeHtml(item.strength)}</div>` : ''}${item.dosage_form ? `<div>${escapeHtml(item.dosage_form)}</div>` : ''}</td>
-      <td>${escapeHtml(item.dose_label)}</td>
-      <td>${escapeHtml(item.frequency)}</td>
-      <td>${escapeHtml(item.duration)}</td>
-      <td>${escapeHtml(item.instructions || '—')}</td>
-    </tr>`).join('');
-  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Prescription RX-${escapeHtml(prescription.id)}</title><style>
-    @page{size:A4;margin:14mm}*{box-sizing:border-box}body{margin:0 auto;max-width:185mm;color:${theme.color.ink};font:12px/1.5 Arial,Helvetica,sans-serif}
-    .masthead{padding:18px 20px;background:${theme.color.navy};color:white;border-bottom:4px solid ${theme.color.gold};display:flex;justify-content:space-between;gap:15px}
-    .brand{font-size:18px;font-weight:800}.sub{color:${theme.color.mintDark};font-size:9px;letter-spacing:.8px;margin-top:3px}.clinic{text-align:right;font-size:10px}
-    main{padding:22px 4px}.title{font:26px Georgia,serif;margin:0 0 3px}.meta{color:${theme.color.muted};font-size:10px}
-    .patient{margin:18px 0;padding:13px 15px;border:1px solid ${theme.color.line};border-left:4px solid ${theme.color.green};background:${theme.color.paper};border-radius:8px}
-    .patient strong{font:18px Georgia,serif}.patient-meta{margin-top:5px;color:${theme.color.inkSoft};font-size:10px}
-    h2{margin:17px 0 8px;font-size:11px;letter-spacing:.8px;text-transform:uppercase;color:${theme.color.green}}
-    .diagnosis,.notes{margin:10px 0;padding:10px 12px;background:${theme.color.paper};border-radius:7px;white-space:pre-wrap}
-    table{width:100%;border-collapse:collapse;font-size:10px}th,td{padding:8px 7px;border:1px solid ${theme.color.line};text-align:left;vertical-align:top}th{background:${theme.color.mint};color:${theme.color.inkSoft};font-size:9px}
-    .footer{margin-top:42px;display:flex;justify-content:space-between;align-items:flex-end;gap:20px}.signature{min-width:180px;padding-top:8px;border-top:1px solid ${theme.color.ink};text-align:center;font-size:10px}
-    @media print{body{max-width:none}.masthead{break-inside:avoid}tr{break-inside:avoid}}
-  </style></head><body>
-    <header class="masthead"><div><div class="brand">${escapeHtml(clinicBrand.tenantName)}</div><div class="sub">CONFIDENTIAL CLINICAL PRESCRIPTION</div></div><div class="clinic">${escapeHtml(prescription.clinic_name)}<br>${escapeHtml(clinicBrand.id === 'dr-tanvi' ? 'Goa' : 'Mapusa, Goa')}</div></header>
-    <main><h1 class="title">Prescription</h1><div class="meta">RX-${escapeHtml(prescription.id)} · ${escapeHtml(formatDateTimeDisplay(prescription.prescribed_at))}</div>
-    <section class="patient"><strong>${escapeHtml(prescription.patient_name)}</strong><div class="patient-meta">Patient ID ${escapeHtml(prescription.patient_code || formatPatientDisplayId(prescription.patient_id))}${prescription.date_of_birth ? ` · DOB ${escapeHtml(formatDateDisplay(prescription.date_of_birth))}` : ''}${prescription.visit_id ? ` · Visit ${escapeHtml(prescription.visit_id)}` : ''}</div></section>
-    ${prescription.diagnosis ? `<h2>Assessment / diagnosis</h2><div class="diagnosis">${escapeHtml(prescription.diagnosis)}</div>` : ''}
-    <h2>Prescribed medicines</h2><table><thead><tr><th>#</th><th>Medicine</th><th>Dose</th><th>Frequency</th><th>Duration</th><th>Instructions</th></tr></thead><tbody>${items}</tbody></table>
-    ${prescription.notes ? `<h2>Additional instructions</h2><div class="notes">${escapeHtml(prescription.notes)}</div>` : ''}
-    <div class="footer"><div class="meta">Prepared by ${escapeHtml(prescription.prescriber_name || 'Clinic doctor')}</div><div class="signature">${escapeHtml(prescription.prescriber_name || 'Authorised clinician')}</div></div>
-    </main></body></html>`;
 }
 
 export default function ClinicPrescriptionsScreen() {
@@ -159,6 +97,8 @@ export default function ClinicPrescriptionsScreen() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [printingId, setPrintingId] = useState<string | null>(null);
+  const [printRequest, setPrintRequest] = useState<Prescription | null>(null);
+  const qrRef = useRef<Svg | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -215,7 +155,28 @@ export default function ClinicPrescriptionsScreen() {
     return () => clearTimeout(timer);
   }, [load]);
 
+  useEffect(() => {
+    if (!printRequest) return;
+    let active = true;
+    void qrCodeDataUri(qrRef.current)
+      .then((qrDataUri) => printHtmlDocument(
+        prescriptionHtml(printRequest, qrDataUri, new Date()),
+        `Prescription RX-${printRequest.id}`,
+      ))
+      .catch((printError: unknown) => {
+        if (active) setError(printError instanceof Error ? printError.message : 'Could not prepare the prescription PDF.');
+      })
+      .finally(() => {
+        if (active) {
+          setPrintingId(null);
+          setPrintRequest(null);
+        }
+      });
+    return () => { active = false; };
+  }, [printRequest]);
+
   const canCreate = Boolean(permissions?.prescriptions.create);
+  const canManageMaster = Boolean(permissions?.prescriptions.master_manage);
   const selectedMedicine = catalog.find((medicine) => medicine.id === selectedMedicineId);
   const selectedDose = selectedMedicine?.doses.find((dose) => dose.id === selectedDoseId);
   const doseMedicine = catalog.find((medicine) => medicine.id === doseMedicineId);
@@ -462,21 +423,24 @@ export default function ClinicPrescriptionsScreen() {
     }
   };
 
-  const printPrescription = async (prescription: Prescription) => {
+  const printPrescription = (prescription: Prescription) => {
     setPrintingId(prescription.id);
     setError(null);
-    try {
-      await printHtmlDocument(prescriptionHtml(prescription), `Prescription RX-${prescription.id}`);
-    } catch (printError) {
-      setError(printError instanceof Error ? printError.message : 'Could not prepare the prescription PDF.');
-    } finally {
-      setPrintingId(null);
-    }
+    setPrintRequest(prescription);
   };
 
   return (
     <StaffArea active="Prescriptions" title="Prescriptions">
       <View style={styles.content}>
+        <View pointerEvents="none" style={styles.qrGenerator}>
+          <QRCode
+            getRef={(ref) => { qrRef.current = ref; }}
+            value={printRequest ? `${clinicBrand.id}:prescription:${printRequest.id}` : `${clinicBrand.id}:prescription:ready`}
+            size={128}
+            color={theme.color.ink}
+            backgroundColor={theme.color.white}
+          />
+        </View>
         {error ? <Notice tone="error">{error}</Notice> : null}
         {notice ? <Notice tone="success">{notice}</Notice> : null}
         {loading ? <Text style={styles.helper}>Loading patient and prescription data…</Text> : null}
@@ -552,11 +516,15 @@ export default function ClinicPrescriptionsScreen() {
           </Card>
         ) : null}
 
-        {canCreate ? (
+        {canManageMaster || canCreate ? (
           <Card style={styles.sectionCard}>
             <Text style={styles.sectionTitle}>Compose prescription</Text>
             {catalog.length === 0 ? (
-              <Notice>Add medicines and dose options to the clinic master before creating a prescription. No clinical defaults are preloaded.</Notice>
+              <Notice>
+                {canManageMaster
+                  ? 'Add approved medicines and dose options to the clinic master before creating a prescription. No clinical defaults are preloaded.'
+                  : 'No approved medicines or doses are in the clinic master yet. Ask an administrator to add them or grant you dose-master access.'}
+              </Notice>
             ) : null}
             {templates.length > 0 ? (
               <View style={styles.templateShelf}>
@@ -700,49 +668,61 @@ export default function ClinicPrescriptionsScreen() {
               style={styles.masterHeading}
             >
               <View>
-                <Text style={styles.sectionTitle}>Clinic medicine & dose master</Text>
-                <Text style={styles.helper}>Only clinician-entered options appear in prescription dropdowns.</Text>
+                <Text style={styles.sectionTitle}>
+                  {canManageMaster ? 'Clinic medicine & dose master' : 'Prescription template master'}
+                </Text>
+                <Text style={styles.helper}>
+                  {canManageMaster
+                    ? 'Approved clinic options appear in prescription dropdowns.'
+                    : 'Only clinic-approved templates appear here. Ask an administrator for medicine and dose master access.'}
+                </Text>
               </View>
               <Text style={styles.chevron}>{masterOpen ? '▲' : '▼'}</Text>
             </Pressable>
             {masterOpen ? (
               <View style={styles.masterContent}>
-                <Text style={styles.label}>Add medicine</Text>
-                <View style={[styles.twoColumns, wide && styles.twoColumnsWide]}>
-                  <Field label="Medicine name" placeholder="Enter the master medicine name" value={newMedicineName} onChangeText={setNewMedicineName} maxLength={120} />
-                  <Field label="Strength (optional)" placeholder="Enter master strength" value={newMedicineStrength} onChangeText={setNewMedicineStrength} maxLength={80} />
-                  <Field label="Dosage form (optional)" placeholder="Enter form, e.g. tablet" value={newDosageForm} onChangeText={setNewDosageForm} maxLength={80} />
-                </View>
-                <AppButton variant="outline" onPress={() => void addMedicine()} disabled={saving || !newMedicineName.trim()}>
-                  Add to medicine master
-                </AppButton>
-                <View style={styles.divider} />
-                <Text style={styles.label}>Add a dose option</Text>
-                <View style={styles.choiceList}>
-                  {catalog.map((medicine) => (
-                    <Pressable
-                      key={medicine.id}
-                      accessibilityRole="button"
-                      accessibilityState={{ selected: doseMedicineId === medicine.id }}
-                      onPress={() => setDoseMedicineId(medicine.id)}
-                      style={[styles.choice, doseMedicineId === medicine.id && styles.choiceSelected]}
-                    >
-                      <Text style={[styles.choiceText, doseMedicineId === medicine.id && styles.choiceTextSelected]}>
-                        {medicine.name}{medicine.strength ? ` · ${medicine.strength}` : ''}
+                {canManageMaster ? (
+                  <>
+                    <Text style={styles.label}>Add medicine</Text>
+                    <View style={[styles.twoColumns, wide && styles.twoColumnsWide]}>
+                      <Field label="Medicine name" placeholder="Enter the master medicine name" value={newMedicineName} onChangeText={setNewMedicineName} maxLength={120} />
+                      <Field label="Strength (optional)" placeholder="Enter master strength" value={newMedicineStrength} onChangeText={setNewMedicineStrength} maxLength={80} />
+                      <Field label="Dosage form (optional)" placeholder="Enter form, e.g. tablet" value={newDosageForm} onChangeText={setNewDosageForm} maxLength={80} />
+                    </View>
+                    <AppButton variant="outline" onPress={() => void addMedicine()} disabled={saving || !newMedicineName.trim()}>
+                      Add to medicine master
+                    </AppButton>
+                    <View style={styles.divider} />
+                    <Text style={styles.label}>Add a dose option</Text>
+                    <View style={styles.choiceList}>
+                      {catalog.map((medicine) => (
+                        <Pressable
+                          key={medicine.id}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: doseMedicineId === medicine.id }}
+                          onPress={() => setDoseMedicineId(medicine.id)}
+                          style={[styles.choice, doseMedicineId === medicine.id && styles.choiceSelected]}
+                        >
+                          <Text style={[styles.choiceText, doseMedicineId === medicine.id && styles.choiceTextSelected]}>
+                            {medicine.name}{medicine.strength ? ` · ${medicine.strength}` : ''}
+                          </Text>
+                        </Pressable>
+                      ))}
+                    </View>
+                    {doseMedicine ? (
+                      <Text style={styles.helper}>
+                        Existing dose options: {doseMedicine.doses.length ? doseMedicine.doses.map((dose) => dose.label).join(' · ') : 'None'}
                       </Text>
-                    </Pressable>
-                  ))}
-                </View>
-                {doseMedicine ? (
-                  <Text style={styles.helper}>
-                    Existing dose options: {doseMedicine.doses.length ? doseMedicine.doses.map((dose) => dose.label).join(' · ') : 'None'}
-                  </Text>
+                    ) : null}
+                    <Field label="Dose label" placeholder="Enter a clinic-approved dose option" value={newDoseLabel} onChangeText={setNewDoseLabel} maxLength={80} />
+                    <AppButton variant="outline" onPress={() => void addDose()} disabled={saving || !doseMedicineId || !newDoseLabel.trim()}>
+                      Add dose option
+                    </AppButton>
+                  </>
                 ) : null}
-                <Field label="Dose label" placeholder="Enter a clinic-approved dose option" value={newDoseLabel} onChangeText={setNewDoseLabel} maxLength={80} />
-                <AppButton variant="outline" onPress={() => void addDose()} disabled={saving || !doseMedicineId || !newDoseLabel.trim()}>
-                  Add dose option
-                </AppButton>
-                <View style={styles.divider} />
+                {canCreate ? (
+                  <>
+                    {canManageMaster ? <View style={styles.divider} /> : null}
                 <Text style={styles.sectionTitle}>Prescription template master</Text>
                 <Text style={styles.helper}>
                   Create clinic-approved templates from the items in the composer. Templates are suggestions only; confirm every detail for each patient.
@@ -794,6 +774,8 @@ export default function ClinicPrescriptionsScreen() {
                 <Text style={styles.disclaimer}>
                   Do not add a medicine, dose or template unless it has been approved for this clinic. No medication templates are preloaded.
                 </Text>
+                  </>
+                ) : null}
               </View>
             ) : null}
           </Card>
@@ -857,6 +839,7 @@ export default function ClinicPrescriptionsScreen() {
 
 const styles = StyleSheet.create({
   content: { gap: 12, paddingBottom: 24 },
+  qrGenerator: { position: 'absolute', top: 0, left: -10000, width: 128, height: 128 },
   sectionCard: { gap: 10 },
   sectionTitle: { color: theme.color.ink, fontSize: 17, fontWeight: '800' },
   helper: { color: theme.color.muted, fontSize: 11, lineHeight: 16 },

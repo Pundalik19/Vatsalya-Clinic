@@ -32,6 +32,7 @@ const navigation: NavigationItem[] = [
   { label: 'Patients', path: '/admin/modules/patients', icon: UsersRound, module: 'patients' },
   { label: 'Visits', path: '/admin/modules/visits', icon: ClipboardPlus, module: 'visits' },
   { label: 'Prescriptions', path: '/admin/prescriptions', icon: ClipboardPlus, module: 'prescriptions' },
+  { label: 'Reports', path: '/admin/reports', icon: ClipboardPlus },
   { label: 'Revenue', path: '/admin/modules/revenue', icon: WalletCards, module: 'revenue' },
   { label: 'Expenses', path: '/admin/modules/expenses', icon: ReceiptText, module: 'expenses' },
   { label: 'Seminars', path: '/admin/modules/seminars', icon: CalendarDays, module: 'seminars' },
@@ -51,8 +52,11 @@ export function StaffArea({
   const { session, profile, memberships, activeTenant, loading, selectTenant, signOut: authSignOut } = useAuth();
   const [signingOut, setSigningOut] = useState(false);
   const [signOutError, setSignOutError] = useState<string | null>(null);
+  const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [accessState, setAccessState] = useState<WorkspaceAccessState | null>(null);
   const isAdmin = activeTenant?.role === 'owner' || activeTenant?.role === 'admin';
+  const canSwitchWorkspace = isAdmin && memberships.length > 1;
   const activeTenantId = activeTenant?.id;
 
   useEffect(() => {
@@ -75,7 +79,7 @@ export function StaffArea({
       setAccessState({
         tenantId: activeTenantId,
         modulePermissions,
-        sharedPermissions: response.sharedPermissions ?? { 'clinics.view': false, 'audit.view': false },
+        sharedPermissions: response.sharedPermissions ?? { 'clinics.view': false, 'audit.view': false, 'reports.view': false },
         error: null,
       });
     }).catch((loadError: unknown) => {
@@ -100,6 +104,17 @@ export function StaffArea({
       setSignOutError(`Could not sign out: ${error instanceof Error ? error.message : 'unknown server error'}`);
     } finally {
       setSigningOut(false);
+    }
+  };
+
+  const switchWorkspace = async (tenantId: string) => {
+    setWorkspaceError(null);
+    try {
+      await selectTenant(tenantId);
+      setWorkspaceMenuOpen(false);
+      router.replace('/admin/workspace');
+    } catch (switchError) {
+      setWorkspaceError(switchError instanceof Error ? switchError.message : 'Could not switch clinic workspaces.');
     }
   };
 
@@ -150,6 +165,14 @@ export function StaffArea({
     if (item.adminOnly && !isAdmin) return false;
     if (item.module && !isAdmin) return Boolean(tenantAccess?.modulePermissions?.[item.module]?.view);
     if (item.label === 'Activity log' && !isAdmin) return Boolean(tenantAccess?.sharedPermissions?.['audit.view']);
+    if (item.label === 'Reports' && !isAdmin) {
+      return Boolean(
+        tenantAccess?.sharedPermissions?.['reports.view']
+        && tenantAccess.modulePermissions?.appointments.view
+        && tenantAccess.modulePermissions?.revenue.view
+        && tenantAccess.modulePermissions?.expenses.view,
+      );
+    }
     return true;
   });
   const accessError = tenantAccess?.error;
@@ -164,12 +187,22 @@ export function StaffArea({
             <Text style={styles.brandCaption}>{clinicBrand.id === 'dr-tanvi' ? 'OPHTHALMOLOGY' : 'MOTHER & CHILD CARE'}</Text>
           </View>
         </Pressable>
-        <View style={styles.topRight}>
+        <View style={[styles.topRight, compact && styles.topRightCompact]}>
           {!compact ? (
             <View>
               <Text style={styles.welcome}>Good day{profile?.full_name ? `, ${profile.full_name}` : ''}</Text>
               <Text style={styles.role}>{activeTenant?.role.toUpperCase() ?? profile?.role.toUpperCase()} ACCESS</Text>
             </View>
+          ) : null}
+          {canSwitchWorkspace ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded: workspaceMenuOpen }}
+              onPress={() => setWorkspaceMenuOpen((open) => !open)}
+              style={[styles.switchWorkspace, compact && styles.switchWorkspaceCompact]}
+            >
+              <Text style={styles.switchWorkspaceText}>{compact ? 'Switch' : 'Switch workspace'}</Text>
+            </Pressable>
           ) : null}
           <Pressable accessibilityRole="button" accessibilityLabel="Sign out" onPress={() => void signOut()} disabled={signingOut} style={styles.signOut}>
             <LogOut size={15} color={theme.color.ink} />
@@ -177,6 +210,24 @@ export function StaffArea({
           </Pressable>
         </View>
       </View>
+      {workspaceMenuOpen ? (
+        <View style={styles.workspacePicker}>
+          <Text style={styles.workspacePickerTitle}>Choose a clinic workspace</Text>
+          {memberships.map((tenant) => (
+            <Pressable
+              key={tenant.id}
+              accessibilityRole="button"
+              accessibilityState={{ selected: tenant.id === activeTenantId }}
+              onPress={() => void switchWorkspace(tenant.id)}
+              style={[styles.workspaceOption, tenant.id === activeTenantId && styles.workspaceOptionActive]}
+            >
+              <Text style={styles.workspaceOptionName}>{tenant.name}</Text>
+              <Text style={styles.workspaceOptionDetail}>{tenant.slug} · {tenant.role}</Text>
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
+      {workspaceError ? <View style={styles.signOutNotice}><Notice tone="error">{workspaceError}</Notice></View> : null}
       {signOutError ? <View style={styles.signOutNotice}><Notice tone="error">{signOutError}</Notice></View> : null}
       <View style={[styles.body, compact && styles.bodyCompact]}>
         {!compact ? (
@@ -255,10 +306,20 @@ const styles = StyleSheet.create({
   brandName: { color: theme.color.ink, fontSize: 15, fontWeight: '800' },
   brandCaption: { color: theme.color.muted, fontSize: 11, fontWeight: '800', letterSpacing: 1.15, marginTop: 2 },
   topRight: { flexDirection: 'row', alignItems: 'center', gap: 20 },
+  topRightCompact: { gap: 8 },
   welcome: { color: theme.color.ink, fontSize: 15, fontWeight: '700', textAlign: 'right' },
   role: { color: theme.color.muted, fontSize: 12, letterSpacing: 1, textAlign: 'right', marginTop: 3 },
   signOut: { minHeight: 42, flexDirection: 'row', alignItems: 'center', gap: 7, borderWidth: 1, borderColor: theme.color.line, borderRadius: 12, paddingHorizontal: 12 },
   signOutText: { color: theme.color.ink, fontSize: 14, fontWeight: '700' },
+  switchWorkspace: { minHeight: 42, justifyContent: 'center', borderWidth: 1, borderColor: theme.color.line, borderRadius: 12, paddingHorizontal: 12 },
+  switchWorkspaceCompact: { paddingHorizontal: 8 },
+  switchWorkspaceText: { color: theme.color.ink, fontSize: 13, fontWeight: '700' },
+  workspacePicker: { gap: 8, padding: 14, borderBottomWidth: 1, borderColor: theme.color.line, backgroundColor: theme.color.white },
+  workspacePickerTitle: { color: theme.color.ink, fontSize: 14, fontWeight: '800', marginBottom: 2 },
+  workspaceOption: { gap: 2, borderWidth: 1, borderColor: theme.color.line, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 9 },
+  workspaceOptionActive: { borderColor: theme.color.green, backgroundColor: theme.color.mint },
+  workspaceOptionName: { color: theme.color.ink, fontSize: 13, fontWeight: '700' },
+  workspaceOptionDetail: { color: theme.color.muted, fontSize: 11 },
   signOutNotice: { paddingHorizontal: 20, paddingTop: 12 },
   body: { flex: 1, minHeight: 0, width: '100%', maxWidth: 1440, alignSelf: 'center', flexDirection: 'row' },
   bodyCompact: { paddingBottom: 0 },

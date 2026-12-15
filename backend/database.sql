@@ -89,6 +89,8 @@ CREATE TABLE `clinics` (
   `map_url` varchar(500) NOT NULL,
   `is_active` tinyint(1) NOT NULL DEFAULT 1,
   `max_daily_bookings` smallint(5) UNSIGNED NOT NULL DEFAULT 20,
+  `slot_duration_minutes` tinyint(3) UNSIGNED NOT NULL DEFAULT 30,
+  `appointments_per_slot` smallint(5) UNSIGNED NOT NULL DEFAULT 2,
   `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
   `default_fee` decimal(12,2) NOT NULL DEFAULT 0.00,
   `default_discount_percent` decimal(5,2) NOT NULL DEFAULT 0.00,
@@ -275,11 +277,13 @@ ALTER TABLE `appointments`
   ADD UNIQUE KEY `appointments_medipoly_id_unique` (`medipoly_appointment_id`),
   ADD KEY `appointments_creator_date_idx` (`created_by`,`appointment_at`),
   ADD KEY `appointments_clinic_date_idx` (`clinic_id`,`appointment_at`),
+  ADD KEY `appointments_public_slot_idx` (`tenant_id`,`clinic_id`,`appointment_at`,`status`),
   ADD KEY `appointments_patient_fk` (`patient_id`);
 
 ALTER TABLE `appointment_blocks`
   ADD PRIMARY KEY (`id`),
   ADD KEY `appointment_blocks_window_idx` (`clinic_id`,`starts_at`,`ends_at`),
+  ADD KEY `appointment_blocks_public_window_idx` (`tenant_id`,`clinic_id`,`starts_at`,`ends_at`),
   ADD KEY `appointment_blocks_creator_fk` (`created_by`);
 
 ALTER TABLE `appointment_email_reminders`
@@ -316,7 +320,8 @@ ALTER TABLE `clinic_capacity_changes`
 
 ALTER TABLE `clinic_schedules`
   ADD PRIMARY KEY (`id`),
-  ADD UNIQUE KEY `clinic_schedule_unique` (`clinic_id`,`day_of_week`,`session_number`);
+  ADD UNIQUE KEY `clinic_schedule_unique` (`clinic_id`,`day_of_week`,`session_number`),
+  ADD KEY `clinic_schedules_public_day_idx` (`tenant_id`,`clinic_id`,`day_of_week`,`is_active`,`opens_at`);
 
 ALTER TABLE `contact_messages`
   ADD PRIMARY KEY (`id`),
@@ -347,6 +352,7 @@ ALTER TABLE `patients`
   ADD KEY `patients_owner_created_idx` (`owner_user_id`,`created_at`),
   ADD KEY `patients_name_idx` (`full_name`),
   ADD KEY `patients_phone_idx` (`phone`),
+  ADD KEY `patients_public_identity_idx` (`tenant_id`,`phone`,`relationship`,`full_name`),
   ADD KEY `patients_creator_fk` (`created_by`);
 
 ALTER TABLE `patient_records`

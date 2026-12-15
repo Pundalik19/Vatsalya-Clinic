@@ -20,6 +20,7 @@ $staffId = '90000000-0000-4000-8000-000000000006';
 $doctorId = '90000000-0000-4000-8000-000000000007';
 $ownerToken = str_repeat('a', 64);
 $staffToken = str_repeat('b', 64);
+$doctorToken = str_repeat('d', 64);
 $testAppointmentStart = new DateTimeImmutable('next monday 10:00', new DateTimeZone('Asia/Kolkata'));
 
 $clinicQuery = $db->prepare('SELECT id FROM clinics WHERE tenant_id = ? AND slug = ?');
@@ -58,6 +59,7 @@ $insertToken = $db->prepare(
 );
 $insertToken->execute([hash('sha256', $ownerToken), $ownerId]);
 $insertToken->execute([hash('sha256', $staffToken), $staffId]);
+$insertToken->execute([hash('sha256', $doctorToken), $doctorId]);
 $db->prepare(
     'INSERT INTO tenant_domains (id, tenant_id, hostname, verification_token, is_verified, verified_at)
      VALUES (?, ?, ?, ?, 1, UTC_TIMESTAMP())'
@@ -180,14 +182,22 @@ try {
         string $selectedTenant,
         array $params = [],
         ?array $body = null,
+        string $origin = 'https://tenant.integration-test.invalid',
+        ?string $preflightMethod = null,
     ) use ($baseUrl): array {
         $query = http_build_query(['action' => $action, ...$params]);
         $headers = [
             'Authorization: Bearer ' . $token,
             'X-Tenant-ID: ' . $selectedTenant,
-            'Origin: https://tenant.integration-test.invalid',
             'Accept: application/json',
         ];
+        if ($origin !== '') {
+            $headers[] = 'Origin: ' . $origin;
+        }
+        if (strtoupper($method) === 'OPTIONS' && $preflightMethod !== null) {
+            $headers[] = 'Access-Control-Request-Method: ' . strtoupper($preflightMethod);
+            $headers[] = 'Access-Control-Request-Headers: content-type';
+        }
         $options = [
             'method' => $method,
             'header' => implode("\r\n", $headers),
@@ -204,6 +214,9 @@ try {
         $statusLine = $http_response_header[0] ?? '';
         if (!preg_match('/\s(\d{3})\s/', $statusLine, $matches)) {
             throw new RuntimeException('The API response did not contain an HTTP status.');
+        }
+        if ((int)$matches[1] === 204) {
+            return [204, []];
         }
         $decoded = json_decode((string)$responseBody, true);
         if (!is_array($decoded)) {
@@ -320,6 +333,17 @@ try {
         ),
         400,
         'Invalid appointment reporting dates are rejected',
+    );
+    $assertStatus(
+        $request(
+            'mt-module',
+            'GET',
+            $ownerToken,
+            $tenantId,
+            ['module' => 'appointments', 'from' => '2026-02-31'],
+        ),
+        400,
+        'Invalid one-sided appointment date filters are rejected',
     );
     $assertStatus(
         $request(
@@ -447,6 +471,69 @@ try {
         || (int)($revenueReport['financial_summary']['pending_cases'] ?? 0) !== 1
     ) {
         throw new RuntimeException('The filtered revenue report returned incorrect collection or balance totals.');
+    }
+    $clinicReport = $assertStatus(
+        $request(
+            'mt-clinic-reports',
+            'GET',
+            $ownerToken,
+            $tenantId,
+            ['start_date' => $testAppointmentStart->format('Y-m-d'), 'end_date' => $testAppointmentStart->format('Y-m-d')],
+        ),
+        200,
+        'The owner can load tenant-scoped doctor and service reports',
+    );
+    if (
+        !is_array($clinicReport['appointment_reports']['by_doctor'] ?? null)
+        || !is_array($clinicReport['appointment_reports']['by_service'] ?? null)
+        || !in_array('Integration Paediatrician', array_column($clinicReport['appointment_reports']['by_doctor'], 'doctor_name'), true)
+        || !in_array('OPD', array_column($clinicReport['appointment_reports']['by_service'], 'service_type'), true)
+    ) {
+        throw new RuntimeException('The clinic report is missing doctor-wise or service-wise appointment summaries.');
+    }
+    $assertStatus(
+        $request(
+            'mt-clinic-reports',
+            'GET',
+            $staffToken,
+            $tenantId,
+            ['start_date' => $testAppointmentStart->format('Y-m-d'), 'end_date' => $testAppointmentStart->format('Y-m-d')],
+        ),
+        403,
+        'Receptionists without report rights cannot load sensitive clinic reports',
+    );
+    $assertStatus(
+        $request(
+            'mt-clinic-reports',
+            'GET',
+            $ownerToken,
+            $tenantId,
+            ['start_date' => '2026-02-31', 'end_date' => '2026-02-31'],
+        ),
+        400,
+        'Clinic reports reject invalid dates',
+    );
+    $doctorReport = $assertStatus(
+        $request(
+            'mt-clinic-reports',
+            'GET',
+            $doctorToken,
+            $tenantId,
+            ['start_date' => $testAppointmentStart->format('Y-m-d'), 'end_date' => $testAppointmentStart->format('Y-m-d')],
+        ),
+        200,
+        'Doctors with their default report and finance rights can load clinic reports',
+    );
+    if (!is_array($doctorReport['appointment_reports']['by_doctor'] ?? null)) {
+        throw new RuntimeException('The doctor report response is missing doctor-wise data.');
+    }
+    $reportAudit = $db->prepare(
+        "SELECT COUNT(*) FROM tenant_audit_logs
+         WHERE tenant_id = ? AND action = 'report.viewed' AND resource_type = 'clinic_report'"
+    );
+    $reportAudit->execute([$tenantId]);
+    if ((int)$reportAudit->fetchColumn() < 1) {
+        throw new RuntimeException('Clinic report views were not recorded in the tenant audit log.');
     }
     $assertStatus(
         $request(
@@ -576,6 +663,69 @@ try {
         throw new RuntimeException('Password change failed to update the hash or revoke other active sessions.');
     }
 
+    $assertStatus(
+        $request(
+            'mt-prescription-medicines',
+            'POST',
+            $doctorToken,
+            $tenantId,
+            [],
+            ['name' => 'Doctor master permission test', 'strength' => '', 'dosage_form' => ''],
+        ),
+        403,
+        'Doctors cannot change the medicine master until an administrator grants its dedicated right',
+    );
+    $assertStatus(
+        $request(
+            'tenant-member-permissions',
+            'PUT',
+            $ownerToken,
+            $tenantId,
+            ['user_id' => $doctorId],
+            ['permissions' => ['prescriptions.master.manage' => true]],
+        ),
+        200,
+        'The owner can grant the dedicated prescription master right',
+    );
+    $doctorMedicine = $assertStatus(
+        $request(
+            'mt-prescription-medicines',
+            'POST',
+            $doctorToken,
+            $tenantId,
+            [],
+            ['name' => 'Doctor approved master medicine', 'strength' => 'test-only', 'dosage_form' => 'test form'],
+        ),
+        201,
+        'A doctor with the dedicated master right can add a clinic medicine',
+    );
+    $doctorDose = $assertStatus(
+        $request(
+            'mt-prescription-doses',
+            'POST',
+            $doctorToken,
+            $tenantId,
+            [],
+            ['medicine_id' => $doctorMedicine['id'], 'dose_label' => 'Doctor approved dose option'],
+        ),
+        201,
+        'A doctor with the dedicated master right can add a clinic dose option',
+    );
+    $doseCatalog = $assertStatus(
+        $request('mt-prescription-catalog', 'GET', $doctorToken, $tenantId),
+        200,
+        'The clinic prescription dropdown catalog includes approved dose options',
+    );
+    $hasDoctorDose = false;
+    foreach ($doseCatalog['medicines'] ?? [] as $catalogMedicine) {
+        if ((string)($catalogMedicine['id'] ?? '') !== (string)$doctorMedicine['id']) continue;
+        foreach ($catalogMedicine['doses'] ?? [] as $catalogDose) {
+            if ((string)($catalogDose['id'] ?? '') === (string)$doctorDose['id']) $hasDoctorDose = true;
+        }
+    }
+    if (!$hasDoctorDose) {
+        throw new RuntimeException('The doctor-approved dose option is missing from the prescription dropdown catalog.');
+    }
     $medicine = $assertStatus(
         $request(
             'mt-prescription-medicines',
@@ -718,6 +868,43 @@ try {
     $revenueCountBeforePrescription = (int)$db->query(
         'SELECT COUNT(*) FROM revenue_entries WHERE tenant_id = ' . $db->quote($tenantId)
     )->fetchColumn();
+    $visitPayload = [
+        'patient_id' => $patientId,
+        'clinic_id' => $clinicId,
+        'visited_at' => gmdate('Y-m-d H:i:s'),
+    ];
+    $assertStatus(
+        $request('mt-module', 'POST', $ownerToken, $tenantId, ['module' => 'visits'], $visitPayload),
+        400,
+        'A visit cannot be saved without a bill amount',
+    );
+    $assertStatus(
+        $request(
+            'mt-module',
+            'POST',
+            $ownerToken,
+            $tenantId,
+            ['module' => 'visits'],
+            [...$visitPayload, 'fee_amount' => 0],
+        ),
+        400,
+        'A visit cannot be saved with a zero bill amount',
+    );
+    $visit = $assertStatus(
+        $request(
+            'mt-module',
+            'POST',
+            $ownerToken,
+            $tenantId,
+            ['module' => 'visits'],
+            [...$visitPayload, 'fee_amount' => 1250, 'amount_paid' => 500, 'payment_mode' => 'cash'],
+        ),
+        201,
+        'A visit creates a bill when the required amount is entered',
+    );
+    if (($visit['bill_created'] ?? false) !== true || empty($visit['record_id'])) {
+        throw new RuntimeException('The visit API did not return its bill and visit identifiers.');
+    }
     $prescription = $assertStatus(
         $request(
             'mt-prescriptions',
@@ -728,6 +915,7 @@ try {
             [
                 'clinic_id' => $clinicId,
                 'patient_id' => $patientId,
+                'visit_id' => (string)$visit['record_id'],
                 'diagnosis' => 'Integration test assessment',
                 'notes' => 'Test-only instructions',
                 'items' => [[
@@ -742,6 +930,31 @@ try {
         201,
         'A clinician can save a patient-linked prescription',
     );
+    $assertStatus(
+        $request(
+            'mt-prescriptions',
+            'PUT',
+            $ownerToken,
+            $tenantId,
+            ['id' => (string)$prescription['id']],
+            [
+                'clinic_id' => $clinicId,
+                'patient_id' => $patientId,
+                'visit_id' => (string)$visit['record_id'],
+                'diagnosis' => 'Updated integration assessment',
+                'notes' => 'Updated test-only instructions',
+                'items' => [[
+                    'medicine_id' => $medicine['id'],
+                    'dose_id' => $dose['id'],
+                    'frequency' => 'Updated frequency',
+                    'duration' => 'Updated duration',
+                    'instructions' => 'Updated directions',
+                ]],
+            ],
+        ),
+        200,
+        'A clinician can edit a patient-linked prescription',
+    );
     $prescriptionList = $assertStatus(
         $request('mt-prescriptions', 'GET', $ownerToken, $tenantId, ['patient_id' => $patientId]),
         200,
@@ -755,11 +968,22 @@ try {
         !is_array($prescriptionRecord)
         || (string)($prescriptionRecord['id'] ?? '') !== (string)($prescription['id'] ?? '')
         || ($prescriptionRecord['patient_id'] ?? null) !== $patientId
+        || (string)($prescriptionRecord['visit_id'] ?? '') !== (string)$visit['record_id']
+        || ($prescriptionRecord['diagnosis'] ?? null) !== 'Updated integration assessment'
         || count($prescriptionRecord['items'] ?? []) !== 1
         || ($prescriptionRecord['items'][0]['dose_label'] ?? null) !== 'Integration test dose option'
+        || ($prescriptionRecord['items'][0]['frequency'] ?? null) !== 'Updated frequency'
         || $revenueCountAfterPrescription !== $revenueCountBeforePrescription
     ) {
         throw new RuntimeException('The patient prescription response is incomplete or unexpectedly changed clinic billing.');
+    }
+    $prescriptionEditAudit = $db->prepare(
+        "SELECT COUNT(*) FROM tenant_audit_logs
+         WHERE tenant_id = ? AND actor_id = ? AND action = 'prescription.updated' AND resource_id = ?"
+    );
+    $prescriptionEditAudit->execute([$tenantId, $ownerId, (string)$prescription['id']]);
+    if ((int)$prescriptionEditAudit->fetchColumn() !== 1) {
+        throw new RuntimeException('Prescription edits were not recorded in the tenant audit log.');
     }
     $clinicSchedules = $assertStatus(
         $request('tenant-clinic-schedules', 'GET', $ownerToken, $tenantId),
@@ -769,6 +993,8 @@ try {
     if (
         count($clinicSchedules['clinics'] ?? []) !== 1
         || ($clinicSchedules['clinics'][0]['slug'] ?? null) !== 'fixture-clinic'
+        || ($clinicSchedules['clinics'][0]['slot_duration_minutes'] ?? null) !== 30
+        || ($clinicSchedules['clinics'][0]['appointments_per_slot'] ?? null) !== 2
     ) {
         throw new RuntimeException('The clinic schedule list returned missing or cross-tenant clinics.');
     }
@@ -862,6 +1088,8 @@ try {
     $assertStatus(
         $request('tenant-clinic-schedules', 'PUT', $ownerToken, $tenantId, [], [
             'clinic_slug' => 'fixture-clinic',
+            'slot_duration_minutes' => 15,
+            'appointments_per_slot' => 3,
             'schedules' => $invalidSchedules,
         ]),
         400,
@@ -870,6 +1098,8 @@ try {
     $assertStatus(
         $request('tenant-clinic-schedules', 'PUT', $ownerToken, $tenantId, [], [
             'clinic_slug' => 'fixture-clinic',
+            'slot_duration_minutes' => 15,
+            'appointments_per_slot' => 3,
             'schedules' => $weekSchedules,
         ]),
         200,
@@ -883,6 +1113,38 @@ try {
     if ((int)$scheduleAudit->fetchColumn() !== 1) {
         throw new RuntimeException('Clinic schedule changes were not recorded in the tenant audit log.');
     }
+    $capacityAppointmentBody = [
+        'clinic_id' => $clinicId,
+        'patient_id' => $patientId,
+        'appointment_at' => $testAppointmentStart->format('Y-m-d H:i:s'),
+        'service_type' => 'OPD',
+        'specialty' => 'pediatrician',
+        'doctor_user_id' => $doctorId,
+    ];
+    for ($capacityIndex = 0; $capacityIndex < 2; $capacityIndex++) {
+        $assertStatus(
+            $request('mt-module', 'POST', $ownerToken, $tenantId, ['module' => 'appointments'], $capacityAppointmentBody),
+            201,
+            'Staff appointment creation honors the configured slot capacity',
+        );
+    }
+    $assertStatus(
+        $request('mt-module', 'POST', $ownerToken, $tenantId, ['module' => 'appointments'], $capacityAppointmentBody),
+        409,
+        'Staff appointment creation rejects a full configured slot',
+    );
+    $assertStatus(
+        $request(
+            'mt-module',
+            'PATCH',
+            $ownerToken,
+            $tenantId,
+            ['module' => 'appointments', 'id' => (string)$inlineAppointment['id']],
+            ['appointment_at' => $testAppointmentStart->format('Y-m-d H:i:s')],
+        ),
+        409,
+        'Staff appointment rescheduling rejects a full configured slot',
+    );
     $publicContext = $assertStatus(
         $request('tenant-context', 'GET', '', $tenantId),
         200,
@@ -895,13 +1157,65 @@ try {
     ) {
         throw new RuntimeException('The clinic domain returned missing or cross-tenant public clinic data.');
     }
+    $tenantSlugQuery = $db->prepare('SELECT slug FROM tenants WHERE id = ?');
+    $tenantSlugQuery->execute([$tenantId]);
+    $tenantSlug = (string)$tenantSlugQuery->fetchColumn();
+    $previewContext = $assertStatus(
+        $request(
+            'tenant-context',
+            'GET',
+            '',
+            $tenantId,
+            ['tenant_slug' => $tenantSlug],
+            null,
+            'https://preview.integration-test.invalid',
+        ),
+        200,
+        'A public tenant slug resolves a clinic from an unverified preview host',
+    );
+    if (($previewContext['tenant']['id'] ?? null) !== $tenantId) {
+        throw new RuntimeException('The public tenant slug did not resolve the expected clinic.');
+    }
+    $assertStatus(
+        $request(
+            'mt-dashboard',
+            'GET',
+            $ownerToken,
+            $tenantId,
+            [],
+            null,
+            'https://preview.integration-test.invalid',
+        ),
+        403,
+        'An unverified preview host cannot access private tenant APIs by using a public slug',
+    );
+    $assertStatus(
+        $request(
+            'public-appointment-booking',
+            'OPTIONS',
+            '',
+            $tenantId,
+            ['tenant_slug' => $tenantSlug],
+            null,
+            'https://preview.integration-test.invalid',
+            'POST',
+        ),
+        204,
+        'An unverified preview host can preflight the public booking endpoint by tenant slug',
+    );
     $availableSlots = $assertStatus(
         $request(
             'public-appointment-slots',
             'GET',
             '',
             $tenantId,
-            ['clinic' => 'fixture-clinic', 'date' => $testAppointmentStart->format('Y-m-d')],
+            [
+                'clinic' => 'fixture-clinic',
+                'date' => $testAppointmentStart->format('Y-m-d'),
+                'tenant_slug' => $tenantSlug,
+            ],
+            null,
+            'https://preview.integration-test.invalid',
         ),
         200,
         'A verified clinic domain lists only its scheduled appointment times',
@@ -910,16 +1224,18 @@ try {
     if (
         !is_array($bookableSlot)
         || ($bookableSlot['available'] ?? 0) < 1
-        || ($bookableSlot['start'] ?? null) !== '9:30 AM'
+        || ($bookableSlot['start'] ?? null) !== '9:15 AM'
+        || ($bookableSlot['capacity'] ?? null) !== 3
     ) {
         throw new RuntimeException('The clinic did not return the expected available appointment slot.');
     }
-    if (!in_array('4:30 PM', array_column($availableSlots['slots'] ?? [], 'start'), true)) {
+    if (!in_array('4:15 PM', array_column($availableSlots['slots'] ?? [], 'start'), true)) {
         throw new RuntimeException('The clinic did not return availability from its second daily session.');
     }
     $bookingBody = [
         'clinic_slug' => 'fixture-clinic',
         'service_type' => 'OPD',
+        'specialty' => 'pediatrician',
         'appointment_at' => (new DateTimeImmutable(
             (string)$bookableSlot['appointment_at'],
             new DateTimeZone('UTC'),
@@ -929,6 +1245,7 @@ try {
         'email' => 'booking@example.invalid',
         'relationship' => 'self',
         'consent' => true,
+        'tenant_slug' => $tenantSlug,
     ];
     $publicBooking = $assertStatus(
         $request(
@@ -936,14 +1253,15 @@ try {
             'POST',
             '',
             $tenantId,
-            [],
+            ['tenant_slug' => $tenantSlug],
             $bookingBody,
+            'https://preview.integration-test.invalid',
         ),
         201,
         'Public booking creates a tenant-scoped appointment with consent',
     );
     $bookingRecord = $db->prepare(
-        'SELECT a.tenant_id, a.created_by, a.public_booking_consent_at, p.tenant_id AS patient_tenant_id
+        'SELECT a.tenant_id, a.created_by, a.specialty, a.public_booking_consent_at, p.tenant_id AS patient_tenant_id
          FROM appointments a JOIN patients p ON p.id = a.patient_id AND p.tenant_id = a.tenant_id
          WHERE a.id = ?'
     );
@@ -954,10 +1272,70 @@ try {
         || $bookingData['tenant_id'] !== $tenantId
         || $bookingData['patient_tenant_id'] !== $tenantId
         || $bookingData['created_by'] !== null
+        || $bookingData['specialty'] !== 'pediatrician'
         || !$bookingData['public_booking_consent_at']
     ) {
-        throw new RuntimeException('The public booking is missing tenant ownership or recorded consent.');
+        throw new RuntimeException('The public booking is missing tenant ownership, specialty or recorded consent.');
     }
+    $bookingDate = (new DateTimeImmutable(
+        (string)$bookingBody['appointment_at'],
+        new DateTimeZone('UTC'),
+    ))->setTimezone(new DateTimeZone('Asia/Kolkata'))->format('Y-m-d');
+    $publicAppointmentList = $assertStatus(
+        $request(
+            'mt-module',
+            'GET',
+            $ownerToken,
+            $tenantId,
+            [
+                'module' => 'appointments',
+                'from' => $bookingDate,
+                'to' => $bookingDate,
+                'clinic_id' => $clinicId,
+            ],
+        ),
+        200,
+        'The tenant appointment list includes a public booking',
+    );
+    $listedPublicBooking = array_values(array_filter(
+        $publicAppointmentList['appointments'] ?? [],
+        static fn(array $row): bool => (string)($row['id'] ?? '') === (string)$publicBooking['id'],
+    ))[0] ?? null;
+    if (
+        !is_array($listedPublicBooking)
+        || ($listedPublicBooking['patient_name'] ?? null) !== 'Public Booking Patient'
+        || ($listedPublicBooking['status'] ?? null) !== 'confirmed'
+    ) {
+        throw new RuntimeException('The public appointment is missing from the tenant appointment list.');
+    }
+    $upcomingAppointmentList = $assertStatus(
+        $request(
+            'mt-module',
+            'GET',
+            $ownerToken,
+            $tenantId,
+            ['module' => 'appointments', 'from' => $bookingDate, 'upcoming' => '1', 'ascending' => '1'],
+        ),
+        200,
+        'The tenant appointment list supports upcoming appointments with a start date',
+    );
+    if (!in_array(
+        (string)$publicBooking['id'],
+        array_map(
+            static fn(array $row): string => (string)($row['id'] ?? ''),
+            $upcomingAppointmentList['appointments'] ?? [],
+        ),
+        true,
+    )) {
+        throw new RuntimeException('The upcoming appointment list omitted a public booking.');
+    }
+    $invalidSpecialtyBooking = $bookingBody;
+    $invalidSpecialtyBooking['specialty'] = 'unassigned-specialty';
+    $assertStatus(
+        $request('public-appointment-booking', 'POST', '', $tenantId, [], $invalidSpecialtyBooking),
+        400,
+        'Public booking rejects unsupported specialties',
+    );
     $publicEvent = $db->prepare(
         "SELECT COUNT(*) FROM tenant_public_events
          WHERE tenant_id = ? AND action = 'appointment.booked' AND resource_id = ?"

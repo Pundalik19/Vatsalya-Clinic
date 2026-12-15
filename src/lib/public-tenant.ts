@@ -2,6 +2,7 @@ import { apiGet } from '@/lib/api';
 
 export type PublicClinicSchedule = {
   day_of_week: number;
+  session_number?: number;
   opens_at: string;
   closes_at: string;
   is_active: boolean;
@@ -14,6 +15,8 @@ export type PublicClinic = {
   address: string;
   phone: string;
   map_url: string;
+  slot_duration_minutes?: number;
+  appointments_per_slot?: number;
   schedules: PublicClinicSchedule[];
 };
 
@@ -22,8 +25,8 @@ export type PublicTenantContext = {
   clinics: PublicClinic[];
 };
 
-export function getPublicTenantContext() {
-  return apiGet<PublicTenantContext>('tenant-context');
+export function getPublicTenantContext(tenantSlug: string) {
+  return apiGet<PublicTenantContext>('tenant-context', { tenant_slug: tenantSlug });
 }
 
 export function getClinicDays(clinic: PublicClinic) {

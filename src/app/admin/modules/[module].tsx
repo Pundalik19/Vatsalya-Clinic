@@ -7,6 +7,7 @@ import { DateTimeField } from '@/components/DateTimeField';
 import { ReportingPeriodFilter } from '@/components/ReportingPeriodFilter';
 import { appointmentServices } from '@/constants/appointment-services';
 import { clinicBrand, type ClinicSpecialty } from '@/constants/clinic-brand';
+import { useAutoRefresh } from '@/hooks/useAutoRefresh';
 import { apiDelete, apiGet, apiPatch, apiPost } from '@/lib/api';
 import { theme } from '@/constants/theme';
 import { formatDateDisplay, formatGoaDateTimeParts, goaDateInput, goaDateIso, goaDateTimeStorage } from '@/lib/dates';
@@ -343,6 +344,24 @@ export default function ClinicModuleScreen() {
     }
   }, [clinicFilter, config, moduleName, period, reportingRange, revenueFilter]);
 
+  const refreshAppointments = useCallback(async () => {
+    if (moduleName !== 'appointments' || (period === 'custom' && reportingRange === null)) return;
+    try {
+      const response = await apiGet<{ appointments: Row[] }>('mt-module', {
+        module: 'appointments',
+        ...(reportingRange ?? {}),
+        clinic_id: clinicFilter !== 'all' ? clinicFilter : undefined,
+      });
+      setRows(response.appointments ?? []);
+      setError(null);
+    } catch (refreshError) {
+      setError(refreshError instanceof Error ? refreshError.message : 'Could not refresh appointments.');
+      throw refreshError;
+    }
+  }, [clinicFilter, moduleName, period, reportingRange]);
+
+  useAutoRefresh(refreshAppointments, moduleName === 'appointments', 30_000);
+
   useEffect(() => {
     let active = true;
     void Promise.resolve().then(() => {
@@ -490,6 +509,9 @@ export default function ClinicModuleScreen() {
     && (!needsClinic || (canViewClinics && clinics.length > 0))
     && (!needsPatient || (canViewPatients && patients.length > 0))
     && (moduleName !== 'appointments' || canCreatePatients || (canViewPatients && patients.length > 0));
+  const appointmentTenantMismatch = moduleName === 'appointments'
+    && dashboard !== null
+    && dashboard.tenant.slug !== clinicBrand.tenantSlug;
   const createParamValue = Array.isArray(createParam) ? createParam[0] : createParam;
   const createRequestKey = `${moduleName}:${createParamValue ?? ''}`;
 
@@ -733,6 +755,11 @@ export default function ClinicModuleScreen() {
   return (
     <StaffArea active={config.title} title={config.title}>
       <View style={styles.content}>
+        {appointmentTenantMismatch ? (
+          <Notice tone="error">
+            This login is viewing {dashboard?.tenant.name} ({dashboard?.tenant.slug}), but public bookings are saved in the {clinicBrand.tenantName} workspace ({clinicBrand.tenantSlug}). Use Switch workspace if that workspace is listed; if it is not, its owner must grant this account membership first.
+          </Notice>
+        ) : null}
         {error ? <Notice tone="error">{error}</Notice> : null}
         {canCreate || showForm ? (
           <AppButton onPress={showForm ? () => setShowForm(false) : startCreate} disabled={!canCreate && !showForm}>
@@ -760,6 +787,11 @@ export default function ClinicModuleScreen() {
             <Text style={styles.helper}>Choose a valid start and end date to view records.</Text>
           ) : null}
         </Card>
+        {moduleName === 'appointments' ? (
+          <AppButton compact variant="outline" onPress={() => void load()} disabled={loading}>
+            Refresh appointments
+          </AppButton>
+        ) : null}
 
         {showFinancialSummary ? (
           <View style={styles.financialSection}>
@@ -1221,7 +1253,27 @@ export default function ClinicModuleScreen() {
         ) : null}
 
         {loading ? <Text style={styles.helper}>Loading clinic entries…</Text> : null}
-        {!loading && rows.length === 0 ? <Notice>No entries are available in this clinic yet.</Notice> : null}
+        {!loading && rows.length === 0 ? (
+          moduleName === 'appointments' ? (
+            <Card style={styles.emptyState}>
+              <Text style={styles.emptyStateText}>
+                {Number(dashboard?.counts.appointments ?? 0) > 0
+                  ? `${dashboard?.counts.appointments} appointments exist in ${dashboard?.tenant.name}, but none match these filters.`
+                  : `No appointments are stored in ${dashboard?.tenant.name ?? 'this workspace'}. Public bookings are saved to the ${clinicBrand.tenantSlug} workspace; confirm the selected workspace and API database.`}
+              </Text>
+              {Number(dashboard?.counts.appointments ?? 0) > 0 ? (
+                <AppButton compact variant="outline" onPress={() => {
+                  setPeriod('all');
+                  setSearch('');
+                  setClinicFilter('all');
+                  setAppointmentFilter('all');
+                }}>
+                  Show all appointments
+                </AppButton>
+              ) : null}
+            </Card>
+          ) : <Notice>No entries are available in this clinic yet.</Notice>
+        ) : null}
         {!loading && rows.length > 0 && visibleRows.length === 0 ? (
           <Notice>No {moduleName === 'revenue' ? 'bills' : moduleName} match your search and filters.</Notice>
         ) : null}
@@ -1417,6 +1469,8 @@ const styles = StyleSheet.create({
   registerSummary: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, borderTopWidth: 1, borderTopColor: theme.color.line, paddingTop: 10 },
   registerSummaryLabel: { color: theme.color.muted, fontSize: 12, fontWeight: '700' },
   registerTotals: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
+  emptyState: { gap: 10, padding: 14, backgroundColor: theme.color.mint },
+  emptyStateText: { color: theme.color.inkSoft, fontSize: 13, lineHeight: 19 },
   registerCollected: { color: theme.color.green, fontSize: 12, fontWeight: '800' },
   registerOutstanding: { color: theme.color.coral, fontSize: 12, fontWeight: '800' },
   registerExpenseTotal: { color: theme.color.coral, fontSize: 14, fontWeight: '800' },

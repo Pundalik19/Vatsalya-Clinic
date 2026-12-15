@@ -18,7 +18,7 @@ import {
   Stethoscope,
   X,
 } from 'lucide-react-native';
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AccessibilityInfo,
   Animated,
@@ -36,23 +36,24 @@ import {
 } from 'react-native';
 import type { ScrollViewInstance } from 'react-native';
 import { AppButton, Card } from '@/components/ui';
-import { clinicBrand } from '@/constants/clinic-brand';
+import { clinicBrand, type AppointmentServiceCode, type ClinicSpecialty } from '@/constants/clinic-brand';
 import { theme } from '@/constants/theme';
 import { apiGet, apiPost, isBackendConfigured } from '@/lib/api';
 import { useCompactLayout } from '@/lib/use-compact-layout';
 import {
   clinicDateToday,
-  getClinicDays,
-  getClinicHours,
   getPublicTenantContext,
   type PublicClinic,
   type PublicTenantContext,
 } from '@/lib/public-tenant';
+import { scheduleWeekLines } from '@/lib/clinic-schedules';
 
 type PublicSlot = {
   appointment_at: string;
   start: string;
   end: string;
+  capacity: number;
+  booked: number;
   available: number;
   blocked: boolean;
 };
@@ -68,14 +69,6 @@ const primaryLocation = clinicBrand.locations[0];
 const clinicAddress = primaryLocation?.address ?? '';
 const clinicPhone = clinicBrand.phone;
 const clinicMapUrl = primaryLocation?.mapUrl ?? '';
-const weeklyHours = [
-  { day: 'Monday', hours: '9:30 am–12:30 pm · 4:30–7:00 pm' },
-  { day: 'Tuesday', hours: '10:00 am–12:30 pm · 4:30–7:00 pm' },
-  { day: 'Wednesday', hours: '9:30 am–12:30 pm · 4:30–7:00 pm' },
-  { day: 'Thursday', hours: '9:30 am–12:30 pm · 4:30–7:00 pm' },
-  { day: 'Friday', hours: '9:30 am–12:30 pm · 4:30–7:00 pm' },
-  { day: 'Saturday', hours: '10:00 am–12:30 pm · 5:00–7:00 pm' },
-];
 
 const defaultClinic: PublicClinic = {
   id: primaryLocation?.id ?? 'clinic',
@@ -86,6 +79,13 @@ const defaultClinic: PublicClinic = {
   map_url: clinicMapUrl,
   schedules: primaryLocation?.schedules ?? [],
 };
+
+function clinicWeeklyHours(clinic: PublicClinic) {
+  return scheduleWeekLines(clinic.schedules).map((line) => {
+    const separator = line.indexOf('  ');
+    return { day: line.slice(0, separator), hours: line.slice(separator + 2) };
+  });
+}
 
 const defaultContext: PublicTenantContext = {
   tenant: { id: 'local-preview', slug: clinicBrand.tenantSlug, name: clinicBrand.tenantName },
@@ -130,7 +130,7 @@ function usePublicTenant() {
     const timer = setTimeout(() => {
       if (active) setState((current) => ({ ...current, loading: true }));
     }, 0);
-    void getPublicTenantContext()
+    void getPublicTenantContext(clinicBrand.tenantSlug)
       .then((context) => {
         if (!active) return;
         if (context.tenant) {
@@ -438,7 +438,9 @@ function HeroAtmosphere({ reducedMotion }: { reducedMotion: boolean }) {
 
 export function TenantPublicHome() {
   const compact = useCompactLayout();
-  const { loading } = usePublicTenant();
+  const { loading, context } = usePublicTenant();
+  const clinic = context.clinics[0] ?? defaultClinic;
+  const weeklyHours = clinicWeeklyHours(clinic);
   const [scrollY] = useState(() => new Animated.Value(0));
   const scrollRef = useRef<ScrollViewInstance | null>(null);
   const { section: requestedSection } = useLocalSearchParams<{ section?: string }>();
@@ -782,13 +784,9 @@ export function TenantPublicHome() {
               {weeklyHours.map((entry) => (
                 <View key={entry.day} style={styles.hoursRow}>
                   <Text style={styles.hoursDay}>{entry.day}</Text>
-                  <Text style={styles.hoursValue}>{entry.hours}</Text>
+                  <Text style={entry.hours === 'Closed' ? styles.hoursClosed : styles.hoursValue}>{entry.hours}</Text>
                 </View>
               ))}
-              <View style={styles.hoursRow}>
-                <Text style={styles.hoursDay}>Sunday</Text>
-                <Text style={styles.hoursClosed}>Closed</Text>
-              </View>
             </View>
           </View>
         </View>
@@ -867,6 +865,7 @@ export function TenantPublicContact() {
   const compact = useCompactLayout();
   const { context } = usePublicTenant();
   const clinic = context.clinics[0] ?? defaultClinic;
+  const weeklyHours = clinicWeeklyHours(clinic);
 
   return (
     <ScrollView style={styles.page} contentContainerStyle={styles.homeContent}>
@@ -905,13 +904,9 @@ export function TenantPublicContact() {
               {weeklyHours.map((entry) => (
                 <View key={entry.day} style={styles.contactHoursRow}>
                   <Text style={styles.hoursDay}>{entry.day}</Text>
-                  <Text style={styles.hoursValue}>{entry.hours}</Text>
+                  <Text style={entry.hours === 'Closed' ? styles.hoursClosed : styles.hoursValue}>{entry.hours}</Text>
                 </View>
               ))}
-              <View style={styles.contactHoursRow}>
-                <Text style={styles.hoursDay}>Sunday</Text>
-                <Text style={styles.hoursClosed}>Closed</Text>
-              </View>
             </View>
           </View>
         </Card>
@@ -974,16 +969,20 @@ export function TenantPublicBooking() {
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
-  const [service, setService] = useState<'OPD' | 'ENDOSCOPY' | 'MINOR_S1' | 'MAJOR_S2'>('OPD');
+  const [specialty, setSpecialty] = useState<ClinicSpecialty>(
+    clinicBrand.appointmentSpecialties[0]?.value ?? 'gynecologist',
+  );
+  const [service, setService] = useState<AppointmentServiceCode>('OPD');
   const [consent, setConsent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const slotRequestId = useRef(0);
 
   const clinics = context.clinics.length > 0 ? context.clinics : [defaultClinic];
   const clinic = clinics.find((item) => item.slug === clinicSlug) ?? clinics[0] ?? null;
 
-  const loadSlots = async () => {
+  const loadSlots = useCallback(async () => {
     if (!bookingReady) {
       setSlotsError('Online booking is being connected. Please call the clinic to arrange your visit.');
       return;
@@ -992,6 +991,7 @@ export function TenantPublicBooking() {
       setSlotsError('Choose a clinic and a valid date (YYYY-MM-DD).');
       return;
     }
+    const requestId = ++slotRequestId.current;
     setSlotsLoading(true);
     setSlotsError(null);
     setSlots([]);
@@ -1000,15 +1000,23 @@ export function TenantPublicBooking() {
       const response = await apiGet<{ slots: PublicSlot[] }>('public-appointment-slots', {
         clinic: clinic.slug,
         date,
+        tenant_slug: clinicBrand.tenantSlug,
       });
+      if (requestId !== slotRequestId.current) return;
       setSlots(response.slots);
       if (response.slots.length === 0) setSlotsError('No appointment times are available on this date.');
     } catch (loadError) {
+      if (requestId !== slotRequestId.current) return;
       setSlotsError(loadError instanceof Error ? loadError.message : 'Appointment times could not be loaded.');
     } finally {
-      setSlotsLoading(false);
+      if (requestId === slotRequestId.current) setSlotsLoading(false);
     }
-  };
+  }, [bookingReady, clinic, date]);
+
+  useEffect(() => {
+    if (!bookingReady || !clinic || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+    void Promise.resolve().then(loadSlots);
+  }, [bookingReady, clinic, date, loadSlots]);
 
   const submitBooking = async () => {
     if (!bookingReady) {
@@ -1033,15 +1041,17 @@ export function TenantPublicBooking() {
     setMessage(null);
     try {
       const result = await apiPost<{ id: string }>('public-appointment-booking', {
+        tenant_slug: clinicBrand.tenantSlug,
         clinic_slug: clinic.slug,
         service_type: service,
+        specialty,
         appointment_at: new Date(`${selectedSlot.appointment_at.replace(' ', 'T')}Z`).toISOString(),
         patient_name: name.trim(),
         phone: phone.trim(),
         email: email.trim() || null,
         relationship: 'self',
         consent,
-      });
+      }, { tenant_slug: clinicBrand.tenantSlug });
       setMessage(`Your appointment is confirmed. Reference: ${result.id.slice(0, 8).toUpperCase()}`);
       setSelectedSlot(null);
       await loadSlots();
@@ -1134,14 +1144,29 @@ export function TenantPublicBooking() {
                   ]}
                 >
                   <Text style={[styles.slotText, selectedSlot?.appointment_at === slot.appointment_at && styles.slotTextActive]}>
-                    {slot.start}–{slot.end}{slot.available === 0 ? ' · Full' : ''}
+                    {slot.start}–{slot.end}{slot.available === 0 ? ' · Full' : ` · ${slot.available} left`}
                   </Text>
                 </Pressable>
               ))}
             </View>
           ) : null}
 
-          <Text style={styles.label}>Appointment type</Text>
+          <Text style={styles.label}>Choose a specialty</Text>
+          <View style={styles.serviceChoices}>
+            {clinicBrand.appointmentSpecialties.map(({ value, label, description }) => (
+              <Pressable
+                accessibilityRole="radio"
+                accessibilityState={{ selected: specialty === value }}
+                key={value}
+                onPress={() => setSpecialty(value)}
+                style={[styles.serviceChoice, specialty === value && styles.serviceChoiceActive]}
+              >
+                <Text style={[styles.serviceChoiceText, specialty === value && styles.serviceChoiceTextActive]}>{label}</Text>
+                <Text style={[styles.choiceDetail, specialty === value && styles.choiceDetailActive]}>{description}</Text>
+              </Pressable>
+            ))}
+          </View>
+          <Text style={styles.label}>Service</Text>
           <View style={styles.serviceChoices}>
             {clinicBrand.appointmentServices.map(({ value, label }) => (
               <Pressable
@@ -1172,8 +1197,11 @@ export function TenantPublicBooking() {
               I agree that {clinicBrand.clinicName} may use these details to arrange and manage this appointment.
             </Text>
           </Pressable>
-          <AppButton onPress={() => void submitBooking()} disabled={!bookingReady || busy || slotsLoading || !selectedSlot}>
-            {busy ? 'Booking…' : 'Confirm appointment'}
+          {!selectedSlot && bookingReady && !slotsLoading ? (
+            <Text style={styles.small}>Select an available time above to continue. You can still press the button for a reminder.</Text>
+          ) : null}
+          <AppButton onPress={() => void submitBooking()} disabled={!bookingReady || busy}>
+            {busy ? 'Booking…' : selectedSlot ? 'Confirm appointment' : 'Continue booking'}
           </AppButton>
           <Text style={styles.small}>
             Please do not include symptoms or medical details here. For urgent concerns, contact local emergency services.
@@ -1189,8 +1217,10 @@ export function TenantPublicBooking() {
             </Text>
             <Text style={styles.clinicName}>{clinic.name}</Text>
             <Text style={styles.body}>{clinic.address || clinicAddress}</Text>
-            <Text style={styles.schedule}>{getClinicDays(clinic).join(' · ')}</Text>
-            <Text style={styles.body}>{getClinicHours(clinic)}</Text>
+            <Text style={styles.schedule}>{scheduleWeekLines(clinic.schedules).join('\n')}</Text>
+            <Text style={styles.body}>
+              {clinic.slot_duration_minutes ?? 30}-minute slots · {clinic.appointments_per_slot ?? 2} appointments per slot
+            </Text>
             <Pressable onPress={() => void openClinicLink(`tel:${clinicPhone.replace(/[^\d+]/g, '')}`)} style={styles.textAction}>
               <Phone size={16} color={theme.color.green} />
               <Text style={styles.textActionLabel}>{clinic.phone || clinicPhone}</Text>

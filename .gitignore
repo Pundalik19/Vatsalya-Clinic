@@ -6,14 +6,17 @@ coverage/
 *.tsbuildinfo
 .env
 .env.*
+.env dr tanvi
 !.env.example
 !.env.dr-tanvi.example
 .env vats
 backend/api/config.php
 backend/api/configvatsalya.php
+backend/api/configdrtanvi.php
 backend/private_uploads/*
 !backend/private_uploads/.htaccess
 dist-dr-tanvi/
 dist-vatsalya/
 *.pem
 *.key
+*.keystore

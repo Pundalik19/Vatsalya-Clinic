@@ -62,7 +62,12 @@ jobs:
             mysql -h127.0.0.1 -uroot -proot "$database" < backend/migrations/20261213_appointment_specialties.sql
             mysql -h127.0.0.1 -uroot -proot "$database" < backend/migrations/20261214_clinic_prescriptions.sql
             mysql -h127.0.0.1 -uroot -proot "$database" < backend/migrations/20261215_ophthalmology_specialty.sql
+            mysql -h127.0.0.1 -uroot -proot "$database" < backend/migrations/20261217_appointment_slot_settings.sql
             mysql -h127.0.0.1 -uroot -proot "$database" < backend/migrations/20261217_prescription_templates.sql
+          done
+          mysql -h127.0.0.1 -uroot -proot vatsalya_existing -e "UPDATE clinic_schedules s JOIN tenants t ON t.id = s.tenant_id SET s.is_active = 0 WHERE t.slug = 'vatsalya';"
+          for database in vatsalya_existing vatsalya_fresh; do
+            mysql -h127.0.0.1 -uroot -proot "$database" < backend/migrations/20261218_vatsalya_schedule_repair.sql
           done
       - name: Build a separate Dr Tanvi database
         run: |
@@ -75,6 +80,7 @@ jobs:
             20261214_clinic_prescriptions.sql \
             20261215_ophthalmology_specialty.sql \
             20261216_dr_tanvi_deployment_seed.sql \
+            20261217_appointment_slot_settings.sql \
             20261217_prescription_templates.sql; do
             mysql -h127.0.0.1 -uroot -proot tanvi_fresh < "backend/migrations/$migration"
           done
@@ -87,6 +93,12 @@ jobs:
       - name: Verify the Vatsalya seed on a fresh schema
         env:
           MYSQL_TEST_DSN: mysql:host=127.0.0.1;dbname=vatsalya_fresh;charset=utf8mb4
+          MYSQL_TEST_USER: root
+          MYSQL_TEST_PASSWORD: root
+        run: php backend/tests/vatsalya_seed_test.php
+      - name: Verify restored Vatsalya schedule on an existing schema
+        env:
+          MYSQL_TEST_DSN: mysql:host=127.0.0.1;dbname=vatsalya_existing;charset=utf8mb4
           MYSQL_TEST_USER: root
           MYSQL_TEST_PASSWORD: root
         run: php backend/tests/vatsalya_seed_test.php

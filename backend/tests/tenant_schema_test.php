@@ -153,6 +153,24 @@ if ($autoIncrementIds !== 7) {
     throw new RuntimeException('Core clinic and patient records must use auto-increment integer IDs.');
 }
 
+$appointmentSlotColumns = (int)$db->query(
+    "SELECT COUNT(*) FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME = 'clinics'
+       AND COLUMN_NAME IN ('slot_duration_minutes', 'appointments_per_slot')"
+)->fetchColumn();
+$appointmentSlotIndexes = (int)$db->query(
+    "SELECT COUNT(DISTINCT INDEX_NAME) FROM information_schema.STATISTICS
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND INDEX_NAME IN (
+         'appointments_public_slot_idx', 'clinic_schedules_public_day_idx',
+         'appointment_blocks_public_window_idx', 'patients_public_identity_idx'
+       )"
+)->fetchColumn();
+if ($appointmentSlotColumns !== 2 || $appointmentSlotIndexes !== 4) {
+    throw new RuntimeException('Configurable appointment slots or their booking indexes are missing.');
+}
+
 $specialtyColumns = (int)$db->query(
     "SELECT COUNT(*) FROM information_schema.COLUMNS
      WHERE TABLE_SCHEMA = DATABASE()

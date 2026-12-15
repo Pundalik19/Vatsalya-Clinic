@@ -7,17 +7,25 @@ import { AppButton, Card, Notice } from '@/components/ui';
 import { DateTimeField } from '@/components/DateTimeField';
 import { getAppointmentServiceLabel } from '@/constants/appointment-services';
 import { theme } from '@/constants/theme';
-import { formatDateDisplay, formatTimeDisplay, goaAppointmentIso } from '@/lib/dates';
+import { formatDateDisplay, formatTimeDisplay, goaDateInput, goaDateIso, goaDateTimeStorage } from '@/lib/dates';
 import { apiDelete, apiGet, apiPatch } from '@/lib/api';
 
 type Appointment = {
   id: string;
+  patient_id: string;
   appointment_at: string;
   service_type?: string | null;
   status: string;
-  patients: { id: string; full_name: string; patient_code: string } | null;
-  clinics: { name: string } | null;
+  patient_name: string | null;
+  patient_code: string | null;
+  clinic_name: string | null;
 };
+
+function shiftDate(value: string, days: number) {
+  const date = new Date(`${value}T12:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
 
 export default function AdminAppointments() {
   const { profile } = useAuth();
@@ -36,24 +44,29 @@ export default function AdminAppointments() {
     setError(null);
     try {
       const now = new Date();
-      const start = new Date(now);
-      if (filter === 'today') start.setHours(0, 0, 0, 0);
-      if (filter === 'recent') start.setDate(start.getDate() - 30);
+      const today = goaDateIso(goaDateInput(now));
+      if (!today) throw new Error('The clinic date could not be determined.');
       const params: Record<string, string> = {
-        from: start.toISOString(),
+        module: 'appointments',
         ascending: filter === 'recent' ? '0' : '1',
       };
       if (filter === 'today') {
-        const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-        params.to = endOfDay.toISOString();
+        params.from = today;
+        params.to = today;
       }
       if (filter === 'week') {
-        const endOfWeek = new Date(now);
-        endOfWeek.setDate(endOfWeek.getDate() + 7);
-        params.to = endOfWeek.toISOString();
+        params.from = today;
+        params.to = shiftDate(today, 6);
       }
-      if (filter === 'recent') params.to = now.toISOString();
-      const { appointments } = await apiGet<{ appointments: Appointment[] }>('appointments', params);
+      if (filter === 'recent') {
+        params.from = shiftDate(today, -30);
+        params.to = today;
+      }
+      if (filter === 'all') {
+        params.from = today;
+        params.upcoming = '1';
+      }
+      const { appointments } = await apiGet<{ appointments: Appointment[] }>('mt-module', params);
       setItems(appointments);
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Could not load appointments.');
@@ -70,7 +83,7 @@ export default function AdminAppointments() {
   const updateStatus = async (id: string, status: 'completed' | 'cancelled') => {
     setError(null);
     try {
-      await apiPatch('appointment-status', { status }, { id });
+      await apiPatch('mt-module', { status }, { module: 'appointments', id });
     } catch (updateError) {
       setError(`Could not update appointment: ${updateError instanceof Error ? updateError.message : 'server error'}`);
       return;
@@ -97,14 +110,14 @@ export default function AdminAppointments() {
   };
 
   const saveAppointment = async (id: string) => {
-    const appointmentAt = goaAppointmentIso(editDate, editTime);
+    const appointmentAt = goaDateTimeStorage(editDate, editTime);
     if (!appointmentAt) {
       setError('Choose a valid appointment date and time.');
       return;
     }
     setError(null);
     try {
-      await apiPatch('appointment-manage', { appointment_at: appointmentAt }, { id });
+      await apiPatch('mt-module', { appointment_at: appointmentAt }, { module: 'appointments', id });
       setEditingId(null);
       await loadAppointments();
     } catch (saveError) {
@@ -120,7 +133,7 @@ export default function AdminAppointments() {
     }
     setError(null);
     try {
-      await apiDelete('appointment-manage', { id });
+      await apiDelete('mt-module', { module: 'appointments', id });
       setDeleteId(null);
       await loadAppointments();
     } catch (deleteError) {
@@ -140,6 +153,9 @@ export default function AdminAppointments() {
             </Pressable>
           ))}
           <Text style={styles.resultCount}>{items.length} {items.length === 1 ? 'appointment' : 'appointments'}</Text>
+          <AppButton compact variant="outline" onPress={() => void loadAppointments()} disabled={loading}>
+            Refresh list
+          </AppButton>
         </View>
         {error ? <Notice tone="error">{error}</Notice> : null}
         {loading ? <Text style={styles.loading}>Loading appointment list…</Text> : null}
@@ -154,14 +170,14 @@ export default function AdminAppointments() {
                 {year ? <Text style={styles.dateYear}>{year}</Text> : null}
               </View>
               <View style={styles.info}>
-                <Text style={styles.patient}>{item.patients?.full_name ?? 'Patient'}</Text>
+                <Text style={styles.patient}>{item.patient_name ?? 'Patient'}</Text>
                 <Text style={styles.detail}>{getAppointmentServiceLabel(item.service_type)}</Text>
-                {item.patients?.id ? (
-                  <Pressable onPress={() => router.push({ pathname: '/admin/patient/[id]', params: { id: item.patients!.id } })}>
-                    <Text style={styles.patientCodeLink}>{item.patients.patient_code}</Text>
+                {item.patient_id ? (
+                  <Pressable onPress={() => router.push({ pathname: '/admin/patient/[id]', params: { id: item.patient_id } })}>
+                    <Text style={styles.patientCodeLink}>{item.patient_code ?? 'Patient record'}</Text>
                   </Pressable>
                 ) : <Text style={styles.detail}>No patient ID</Text>}
-                <Text style={styles.detail}>{item.clinics?.name ?? 'Clinic'}</Text>
+                <Text style={styles.detail}>{item.clinic_name ?? 'Clinic'}</Text>
                 <Text style={styles.detail}>{formatTimeDisplay(item.appointment_at)}</Text>
                 {editingId === item.id ? (
                   <View style={styles.editForm}>
@@ -192,9 +208,9 @@ export default function AdminAppointments() {
                     </Pressable>
                   </View>
                 ) : null}
-                {item.status === 'completed' && item.patients?.id ? (
+                {item.status === 'completed' && item.patient_id ? (
                   <Pressable
-                    onPress={() => router.push({ pathname: '/admin/new-record', params: { patient_id: item.patients?.id } })}
+                    onPress={() => router.push({ pathname: '/admin/new-record', params: { patient_id: item.patient_id } })}
                     style={styles.completeButton}
                   >
                     <Text style={styles.completeText}>Add visit notes</Text>

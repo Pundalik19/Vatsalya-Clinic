@@ -2,7 +2,6 @@ import { router } from 'expo-router';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { Animated, Platform, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { ArrowRight, Banknote, ChevronDown, ChevronUp, Clock3, CreditCard, X } from 'lucide-react-native';
-import { useAuth } from '@/auth/AuthProvider';
 import { RevenueChart, type RevenueSlice } from '@/components/RevenueChart';
 import { IncomeBarChart, type IncomeClinic } from '@/components/IncomeBarChart';
 import { StaffArea } from '@/components/StaffArea';
@@ -14,7 +13,8 @@ import { theme } from '@/constants/theme';
 import { useAutoRefresh } from '@/hooks/useAutoRefresh';
 import { exportCsv } from '@/lib/export-csv';
 import { formatDateDisplay, formatDateTimeDisplay, goaDateInput, goaDateIso, goaNoonIso } from '@/lib/dates';
-import { apiGet, apiPost } from '@/lib/api';
+import { apiGet, apiPatch } from '@/lib/api';
+import { getAppointmentServiceLabel } from '@/constants/appointment-services';
 
 const chartColors = [theme.color.green, theme.color.coral, theme.color.gold, theme.color.inkSoft, '#7774BB', '#9555A5', theme.color.navy];
 
@@ -56,6 +56,28 @@ type OtherIncomeEntry = {
   description: string;
   amount: number;
   received_at: string;
+};
+
+type DoctorAppointmentReport = {
+  doctor_user_id: string | null;
+  doctor_name: string;
+  specialty: string | null;
+  appointment_count: number;
+  completed_count: number;
+  cancelled_count: number;
+};
+
+type ServiceAppointmentReport = {
+  service_type: string;
+  specialty: string | null;
+  appointment_count: number;
+  completed_count: number;
+  cancelled_count: number;
+};
+
+type AppointmentReports = {
+  by_doctor: DoctorAppointmentReport[];
+  by_service: ServiceAppointmentReport[];
 };
 
 type RevenueMetricMode = 'all' | 'patient-fees' | 'expenses' | 'pending' | 'doctor-share' | 'discounts';
@@ -145,14 +167,37 @@ function isOtherIncomeEntry(value: unknown): value is OtherIncomeEntry {
     && typeof value.received_at === 'string';
 }
 
+function isCount(value: unknown): value is number | string {
+  return isAmount(value) && Number(value) >= 0;
+}
+
+function isDoctorAppointmentReport(value: unknown): value is DoctorAppointmentReport {
+  return isRecord(value)
+    && (value.doctor_user_id === null || typeof value.doctor_user_id === 'string')
+    && typeof value.doctor_name === 'string'
+    && (value.specialty === null || typeof value.specialty === 'string')
+    && isCount(value.appointment_count)
+    && isCount(value.completed_count)
+    && isCount(value.cancelled_count);
+}
+
+function isServiceAppointmentReport(value: unknown): value is ServiceAppointmentReport {
+  return isRecord(value)
+    && typeof value.service_type === 'string'
+    && (value.specialty === null || typeof value.specialty === 'string')
+    && isCount(value.appointment_count)
+    && isCount(value.completed_count)
+    && isCount(value.cancelled_count);
+}
+
 export default function ReportsScreen() {
   const { width } = useWindowDimensions();
   const compact = width < 820;
   const inlinePaymentFields = width >= 640;
-  const { profile } = useAuth();
   const [entries, setEntries] = useState<RevenueEntry[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [otherIncomeEntries, setOtherIncomeEntries] = useState<OtherIncomeEntry[]>([]);
+  const [appointmentReports, setAppointmentReports] = useState<AppointmentReports>({ by_doctor: [], by_service: [] });
   const [dateRange, setDateRange] = useState<ReportDateRange>(initialReportDateRange);
   const [visibleBillCount, setVisibleBillCount] = useState(12);
   const [revenueTab, setRevenueTab] = useState<'all' | 'pending' | 'paid'>('all');
@@ -176,10 +221,6 @@ export default function ReportsScreen() {
 
   const loadRevenue = useCallback(async (background = false) => {
     const requestId = ++requestSequence.current;
-    if (profile?.role !== 'doctor' && profile?.role !== 'admin') {
-      if (requestId === requestSequence.current) setLoading(false);
-      return;
-    }
     if (!isValidReportDateRange(dateRange)) {
       if (requestId === requestSequence.current) setLoading(false);
       return;
@@ -187,7 +228,7 @@ export default function ReportsScreen() {
     if (!background) setLoading(true);
     setError(null);
     try {
-      const response = await apiGet<unknown>('reports', {
+      const response = await apiGet<unknown>('mt-clinic-reports', {
         start_date: dateRange.startDate,
         end_date: dateRange.endDate,
       });
@@ -197,8 +238,13 @@ export default function ReportsScreen() {
         || !Array.isArray(response.expenses)
         || !response.expenses.every(isExpense)
         || !Array.isArray(response.other_income)
-        || !response.other_income.every(isOtherIncomeEntry)) {
-        throw new Error('The reports API response is incomplete. Deploy the matching backend/api/index.php and apply its database migration.');
+        || !response.other_income.every(isOtherIncomeEntry)
+        || !isRecord(response.appointment_reports)
+        || !Array.isArray(response.appointment_reports.by_doctor)
+        || !response.appointment_reports.by_doctor.every(isDoctorAppointmentReport)
+        || !Array.isArray(response.appointment_reports.by_service)
+        || !response.appointment_reports.by_service.every(isServiceAppointmentReport)) {
+        throw new Error('The tenant-scoped reports response is incomplete. Deploy the matching backend API.');
       }
       const data = response.entries;
       const expenseRows = response.expenses;
@@ -207,6 +253,7 @@ export default function ReportsScreen() {
         setEntries(data);
         setExpenses(expenseRows);
         setOtherIncomeEntries(otherIncomeRows);
+        setAppointmentReports(response.appointment_reports as AppointmentReports);
       }
     } catch (loadError) {
       if (requestId === requestSequence.current) {
@@ -215,9 +262,9 @@ export default function ReportsScreen() {
     } finally {
       if (requestId === requestSequence.current) setLoading(false);
     }
-  }, [dateRange, profile?.role]);
+  }, [dateRange]);
 
-  useAutoRefresh(loadRevenue, profile?.role === 'doctor' || profile?.role === 'admin');
+  useAutoRefresh(loadRevenue, true);
 
   const filtered = useMemo(() => {
     return entries.filter((entry) => {
@@ -349,20 +396,27 @@ export default function ReportsScreen() {
 
   const settlePayment = async (entry: RevenueEntry) => {
     const amount = Number(settlementAmount);
-    const paidAt = goaNoonIso(settlementDate);
-    if (!settlementAmount.trim() || !Number.isFinite(amount) || amount <= 0 || !paidAt) {
-      setError('Enter a positive payment amount and valid payment date.');
+    const paidAt = `${settlementDate} 12:00:00`;
+    const validPaymentDate = goaNoonIso(settlementDate);
+    if (
+      !settlementAmount.trim()
+      || !Number.isFinite(amount)
+      || amount <= 0
+      || amount > Number(entry.balance_amount)
+      || !validPaymentDate
+    ) {
+      setError('Enter a positive amount no greater than the outstanding balance and a valid payment date.');
       return;
     }
     setSettling(true);
     setError(null);
     try {
-      await apiPost('payment-settle', {
-        amount,
-        payment_date: paidAt,
+      await apiPatch('mt-module', {
+        amount_paid: Number(entry.amount_paid) + amount,
+        paid_at: paidAt,
         payment_mode: settlementMode,
-        remarks: settlementRemarks.trim(),
-      }, { id: entry.id });
+        payment_remarks: settlementRemarks.trim(),
+      }, { module: 'revenue', id: entry.id });
       setSettlementId(null);
       setSettlementAmount('');
       setSettlementRemarks('');
@@ -422,13 +476,38 @@ export default function ReportsScreen() {
     0,
   );
 
-  const exportReport = async (kind: 'transactions' | 'clinics') => {
+  const exportReport = async (kind: 'transactions' | 'clinics' | 'appointments') => {
     setExporting(true);
     setError(null);
     try {
       const periodName = `${dateRange.startDate}-to-${dateRange.endDate}`;
       const stamp = new Date().toISOString().slice(0, 10);
-      if (kind === 'clinics') {
+      if (kind === 'appointments') {
+        const specialtyLabel = (value: string | null) => clinicBrand.appointmentSpecialties
+          .find(({ value: specialty }) => specialty === value)?.label ?? value ?? 'Not assigned';
+        const rows: (string | number)[][] = [
+          [`${clinicBrand.tenantName} appointment activity`, periodName, `Generated ${formatDateTimeDisplay(new Date())}`],
+          [],
+          ['Group', 'Doctor / service', 'Specialty', 'Appointments', 'Completed', 'Cancelled'],
+          ...appointmentReports.by_doctor.map((item) => [
+            'Doctor',
+            item.doctor_name,
+            specialtyLabel(item.specialty),
+            Number(item.appointment_count),
+            Number(item.completed_count),
+            Number(item.cancelled_count),
+          ]),
+          ...appointmentReports.by_service.map((item) => [
+            'Service',
+            getAppointmentServiceLabel(item.service_type),
+            specialtyLabel(item.specialty),
+            Number(item.appointment_count),
+            Number(item.completed_count),
+            Number(item.cancelled_count),
+          ]),
+        ];
+        await exportCsv(`${clinicBrand.appSlug}-appointments-${periodName}-${stamp}.csv`, rows);
+      } else if (kind === 'clinics') {
         const rows: (string | number)[][] = [
           [`${clinicBrand.tenantName} summary`, periodName, `Generated ${formatDateTimeDisplay(new Date())}`],
           [],
@@ -506,7 +585,7 @@ export default function ReportsScreen() {
   };
 
   return (
-    <StaffArea active="Revenue" title="Clinic-wise revenue">
+    <StaffArea active="Reports" title="Clinic reports">
       <View style={styles.content}>
         {error ? <Notice tone="error">{error}</Notice> : null}
         <Card style={styles.exportCard}>
@@ -518,6 +597,9 @@ export default function ReportsScreen() {
             <Pressable accessibilityRole="button" disabled={exporting || loading} onPress={() => void exportReport('clinics')} style={[styles.exportButton, (exporting || loading) && styles.exportButtonDisabled]}>
               <Text style={styles.exportButtonText}>{exporting ? 'Preparing…' : 'Clinic summary CSV'}</Text>
             </Pressable>
+            <Pressable accessibilityRole="button" disabled={exporting || loading} onPress={() => void exportReport('appointments')} style={[styles.exportButton, (exporting || loading) && styles.exportButtonDisabled]}>
+              <Text style={styles.exportButtonText}>Doctor & service CSV</Text>
+            </Pressable>
             <Pressable accessibilityRole="button" disabled={exporting || loading} onPress={() => void exportReport('transactions')} style={[styles.exportButton, styles.exportButtonSecondary, (exporting || loading) && styles.exportButtonDisabled]}>
               <Text style={[styles.exportButtonText, styles.exportButtonTextSecondary]}>Revenue & expense CSV</Text>
             </Pressable>
@@ -527,10 +609,66 @@ export default function ReportsScreen() {
           setVisibleBillCount(12);
           setDateRange(range);
         }} />
+        <View style={[styles.appointmentReports, compact && styles.appointmentReportsCompact]}>
+          <Card style={styles.appointmentReportCard}>
+            <Text style={styles.chartTitle}>Appointments by doctor</Text>
+            <Text style={styles.chartSubtitle}>{reportRangeLabel(dateRange)} · all appointment statuses</Text>
+            {appointmentReports.by_doctor.map((item) => {
+              const specialty = clinicBrand.appointmentSpecialties.find(({ value }) => value === item.specialty)?.label
+                ?? item.specialty
+                ?? 'Specialty not assigned';
+              return (
+                <View key={`${item.doctor_user_id ?? 'unassigned'}-${item.specialty ?? 'none'}`} style={styles.appointmentReportRow}>
+                  <View style={styles.appointmentReportCopy}>
+                    <Text style={styles.appointmentReportTitle}>{item.doctor_name}</Text>
+                    <Text style={styles.appointmentReportMeta}>{specialty}</Text>
+                  </View>
+                  <View style={styles.appointmentReportCounts}>
+                    <Text style={styles.appointmentReportTotal}>{Number(item.appointment_count)}</Text>
+                    <Text style={styles.appointmentReportMeta}>visits</Text>
+                  </View>
+                  <Text style={styles.appointmentReportMeta}>
+                    {Number(item.completed_count)} completed · {Number(item.cancelled_count)} cancelled
+                  </Text>
+                </View>
+              );
+            })}
+            {!loading && appointmentReports.by_doctor.length === 0 ? (
+              <Text style={styles.empty}>No appointments for this period.</Text>
+            ) : null}
+          </Card>
+          <Card style={styles.appointmentReportCard}>
+            <Text style={styles.chartTitle}>Appointments by service</Text>
+            <Text style={styles.chartSubtitle}>{reportRangeLabel(dateRange)} · all appointment statuses</Text>
+            {appointmentReports.by_service.map((item) => {
+              const specialty = clinicBrand.appointmentSpecialties.find(({ value }) => value === item.specialty)?.label
+                ?? item.specialty
+                ?? 'Specialty not assigned';
+              return (
+                <View key={`${item.service_type}-${item.specialty ?? 'none'}`} style={styles.appointmentReportRow}>
+                  <View style={styles.appointmentReportCopy}>
+                    <Text style={styles.appointmentReportTitle}>{getAppointmentServiceLabel(item.service_type)}</Text>
+                    <Text style={styles.appointmentReportMeta}>{specialty}</Text>
+                  </View>
+                  <View style={styles.appointmentReportCounts}>
+                    <Text style={styles.appointmentReportTotal}>{Number(item.appointment_count)}</Text>
+                    <Text style={styles.appointmentReportMeta}>visits</Text>
+                  </View>
+                  <Text style={styles.appointmentReportMeta}>
+                    {Number(item.completed_count)} completed · {Number(item.cancelled_count)} cancelled
+                  </Text>
+                </View>
+              );
+            })}
+            {!loading && appointmentReports.by_service.length === 0 ? (
+              <Text style={styles.empty}>No appointments for this period.</Text>
+            ) : null}
+          </Card>
+        </View>
         <View style={styles.metrics}>
           <RevenueMetric title={`Collected · ${reportRangeLabel(dateRange)}`} amount={totals.collected} color={theme.color.green} onPress={() => toggleRevenueMetric('all')} selected={revenueMetricMode === 'all'} />
           <RevenueMetric title="Patient fee collection" amount={totals.patientCollected} color={theme.color.navy} onPress={() => toggleRevenueMetric('patient-fees')} selected={revenueMetricMode === 'patient-fees'} />
-          <OtherIncomeMetric amount={totals.otherIncome} onPress={() => router.push('/admin/other-income' as never)} />
+          <OtherIncomeMetric amount={totals.otherIncome} onPress={() => toggleRevenueMetric('all')} />
           <RevenueMetric title="Practice expenses" amount={totals.periodExpenses} color={theme.color.coral} onPress={() => toggleRevenueMetric('expenses')} selected={revenueMetricMode === 'expenses'} />
           <RevenueMetric title="Outstanding balance" amount={totals.pending} color={theme.color.inkSoft} onPress={() => toggleRevenueMetric('pending')} selected={revenueMetricMode === 'pending'} />
           <RevenueMetric title="Doctor share recorded" amount={totals.doctorShare} color={theme.color.gold} onPress={() => toggleRevenueMetric('doctor-share')} selected={revenueMetricMode === 'doctor-share'} />
@@ -1084,6 +1222,15 @@ function PaymentCount({
 
 const styles = StyleSheet.create({
   content: { gap: 12, paddingBottom: 22 },
+  appointmentReports: { flexDirection: 'row', alignItems: 'stretch', gap: 12 },
+  appointmentReportsCompact: { flexDirection: 'column' },
+  appointmentReportCard: { flex: 1, gap: 8 },
+  appointmentReportRow: { minHeight: 55, flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8, borderTopWidth: 1, borderTopColor: theme.color.line },
+  appointmentReportCopy: { flex: 1, gap: 3 },
+  appointmentReportTitle: { color: theme.color.ink, fontSize: 12, fontWeight: '800' },
+  appointmentReportMeta: { color: theme.color.muted, fontSize: 10, lineHeight: 15 },
+  appointmentReportCounts: { alignItems: 'center', minWidth: 44 },
+  appointmentReportTotal: { color: theme.color.green, fontSize: 16, fontWeight: '900' },
   exportCard: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 15, padding: 18 },
   exportCopy: { flex: 1, minWidth: 210 },
   exportActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },

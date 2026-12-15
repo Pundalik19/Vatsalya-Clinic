@@ -35,6 +35,7 @@ const permissionGroups = [
   { code: 'patients', label: 'Patients' },
   { code: 'visits', label: 'Clinical visits' },
   { code: 'prescriptions', label: 'Prescriptions' },
+  { code: 'reports', label: 'Reports' },
   { code: 'revenue', label: 'Revenue & payments' },
   { code: 'expenses', label: 'Expenses' },
   { code: 'seminars', label: 'Seminars' },
@@ -46,6 +47,7 @@ const permissionActions = [
   { code: 'create', label: 'Add' },
   { code: 'update', label: 'Edit' },
   { code: 'delete', label: 'Delete' },
+  { code: 'master.manage', label: 'Dose master' },
 ] as const;
 
 const staffRoles: Member['role'][] = ['admin', 'doctor', 'receptionist', 'custom'];
@@ -386,6 +388,7 @@ export default function ClinicTeamScreen() {
               </View>
             </View>
             <Text style={styles.copy}>Choose exactly what this team member can view, add, edit or delete. The API also enforces every permission.</Text>
+            <Text style={styles.copy}>Prescription dose-master access is separate from permission to write prescriptions. Reports also require appointment, revenue and expense view rights.</Text>
             {permissionGroups.map((group) => {
               const groupPermissions = permissionNames.filter((permission) => permission.startsWith(`${group.code}.`));
               if (!groupPermissions.length) return null;
@@ -401,7 +404,9 @@ export default function ClinicTeamScreen() {
                         <Pressable
                           key={permission}
                           accessibilityRole="checkbox"
-                          accessibilityLabel={`${action.label} ${group.label}`}
+                          accessibilityLabel={action.code === 'master.manage'
+                            ? 'Manage prescription medicine and dose master'
+                            : `${action.label} ${group.label}`}
                           accessibilityState={{ checked }}
                           onPress={() => setPermissions((current) => ({ ...current, [permission]: !current[permission] }))}
                           style={[styles.permissionToggle, checked && styles.permissionToggleChecked]}

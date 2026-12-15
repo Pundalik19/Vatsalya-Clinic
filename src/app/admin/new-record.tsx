@@ -1,15 +1,23 @@
 import * as ImagePicker from 'expo-image-picker';
 import { router, useLocalSearchParams } from 'expo-router';
-import { Camera, Check, ChevronDown, FilePlus2, QrCode, Search } from 'lucide-react-native';
-import { useEffect, useState } from 'react';
+import QRCode from 'react-native-qrcode-svg';
+import { Camera, Check, ChevronDown, FileDown, FilePlus2, QrCode, Search } from 'lucide-react-native';
+import { useEffect, useRef, useState } from 'react';
 import { Alert, Image, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import type Svg from 'react-native-svg';
 import { StaffArea } from '@/components/StaffArea';
 import { AppButton, Card, Field, Notice } from '@/components/ui';
+import { VisitPrescriptionComposer, type PrescriptionDraftItem, type PrescriptionMedicine } from '@/components/VisitPrescriptionComposer';
 import { DateTimeField } from '@/components/DateTimeField';
+import { clinicBrand } from '@/constants/clinic-brand';
 import { caseCategories, type CaseCategory } from '@/constants/case-categories';
 import { theme } from '@/constants/theme';
 import { goaDateInput, goaDateIso, goaDateTimeStorage } from '@/lib/dates';
-import { apiGet, apiPost, apiUpload, isBackendConfigured } from '@/lib/api';
+import { apiGet, apiPost, apiPut, apiUpload, isBackendConfigured } from '@/lib/api';
+import type { ClinicDashboard } from '@/lib/tenant-access';
+import { printHtmlDocument } from '@/lib/print-document';
+import { prescriptionHtml, type PrescriptionDocument } from '@/lib/prescription-document';
+import { qrCodeDataUri } from '@/lib/qr-code';
 
 type PatientLookup = {
   id: string;
@@ -32,6 +40,17 @@ type RecordResult = {
   amount?: number;
   amount_paid?: number;
   balance_amount?: number;
+};
+type PendingPrescription = {
+  body: {
+    clinic_id: string;
+    patient_id: string;
+    visit_id: string;
+    diagnosis: string;
+    notes: string;
+    items: PrescriptionDraftItem[];
+  };
+  document: Omit<PrescriptionDocument, 'id' | 'prescribed_at'>;
 };
 
 function isRecordResult(value: unknown): value is RecordResult {
@@ -74,15 +93,27 @@ export default function NewRecordScreen() {
   const [plan, setPlan] = useState('');
   const [fee, setFee] = useState('');
   const [discount, setDiscount] = useState('0');
-  const [amountPaid, setAmountPaid] = useState('');
-  const [paymentMode, setPaymentMode] = useState<'cash' | 'online'>('cash');
-  const [paymentDate, setPaymentDate] = useState(goaDateInput());
   const [attachment, setAttachment] = useState<ImagePicker.ImagePickerAsset | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [savedPatientId, setSavedPatientId] = useState<string | null>(null);
   const [savedRecordId, setSavedRecordId] = useState<string | null>(null);
+  const [savedVisit, setSavedVisit] = useState<RecordResult | null>(null);
+  const [savedPrescription, setSavedPrescription] = useState<PrescriptionDocument | null>(null);
+  const [savedPrescriptionItems, setSavedPrescriptionItems] = useState<PrescriptionDraftItem[]>([]);
+  const [prescriptionEditing, setPrescriptionEditing] = useState(false);
+  const [pendingPrescription, setPendingPrescription] = useState<PendingPrescription | null>(null);
+  const [prescriptionCatalog, setPrescriptionCatalog] = useState<PrescriptionMedicine[]>([]);
+  const [prescriptionNotes, setPrescriptionNotes] = useState('');
+  const [prescriptionDraftItems, setPrescriptionDraftItems] = useState<PrescriptionDraftItem[]>([]);
+  const [canComposePrescription, setCanComposePrescription] = useState(false);
+  const [canUpdatePrescription, setCanUpdatePrescription] = useState(false);
+  const [canManagePrescriptionMaster, setCanManagePrescriptionMaster] = useState(false);
+  const [prescriptionAccessError, setPrescriptionAccessError] = useState<string | null>(null);
+  const [printRequest, setPrintRequest] = useState<PrescriptionDocument | null>(null);
+  const [printingPrescription, setPrintingPrescription] = useState(false);
+  const qrRef = useRef<Svg | null>(null);
   const availableCaseTypes = caseTypes.filter((item) => item.category === caseCategory);
   const selectedCaseType = availableCaseTypes.find((item) => String(item.id) === caseTypeId);
   const age = calculateAge(dateOfBirth);
@@ -93,9 +124,24 @@ export default function NewRecordScreen() {
   };
   const grossAmount = toAmount(fee);
   const discountAmount = toAmount(discount);
-  const receivedAmount = toAmount(amountPaid);
   const netAmount = Math.max(0, Math.round((grossAmount - discountAmount) * 100) / 100);
-  const pendingAmount = Math.max(0, Math.round((netAmount - receivedAmount) * 100) / 100);
+
+  const buildPrescriptionDocumentItems = (items: PrescriptionDraftItem[]) => items.map((item) => {
+    const medicine = prescriptionCatalog.find((entry) => entry.id === item.medicine_id);
+    const dose = medicine?.doses.find((entry) => entry.id === item.dose_id);
+    if (!medicine || !dose) {
+      throw new Error('A selected medicine or dose is no longer available. Refresh and review the prescription.');
+    }
+    return {
+      medicine_name: medicine.name,
+      strength: medicine.strength,
+      dosage_form: medicine.dosage_form,
+      dose_label: dose.label,
+      frequency: item.frequency,
+      duration: item.duration,
+      instructions: item.instructions,
+    };
+  });
 
   const showSaveError = (message: string) => {
     setError(message);
@@ -168,6 +214,65 @@ export default function NewRecordScreen() {
     };
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const access = await apiGet<ClinicDashboard>('mt-dashboard');
+          const permissions = access.permissions;
+          if (!active) return;
+          setCanManagePrescriptionMaster(Boolean(permissions?.prescriptions.master_manage));
+          setCanUpdatePrescription(Boolean(permissions?.prescriptions.update));
+          if (
+            !permissions?.prescriptions.create
+            || !permissions.prescriptions.view
+            || !permissions.patients.view
+            || !permissions.visits.view
+          ) {
+            setCanComposePrescription(false);
+            setPrescriptionAccessError('Prescription entry in a visit requires prescription create/view, patient view and visit view permissions.');
+            return;
+          }
+          const { medicines } = await apiGet<{ medicines: PrescriptionMedicine[] }>('mt-prescription-catalog');
+          if (!active) return;
+          setPrescriptionCatalog(medicines);
+          setCanComposePrescription(true);
+          setPrescriptionAccessError(null);
+        } catch (loadError) {
+          if (active) {
+            setCanComposePrescription(false);
+            setPrescriptionAccessError(loadError instanceof Error ? loadError.message : 'Prescription options could not be loaded.');
+          }
+        }
+      })();
+    }, 0);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!printRequest) return;
+    let active = true;
+    void qrCodeDataUri(qrRef.current)
+      .then((qrDataUri) => printHtmlDocument(
+        prescriptionHtml(printRequest, qrDataUri, new Date()),
+        `Prescription RX-${printRequest.id}`,
+      ))
+      .catch((printError: unknown) => {
+        if (active) setError(printError instanceof Error ? printError.message : 'Could not prepare the prescription PDF.');
+      })
+      .finally(() => {
+        if (active) {
+          setPrintingPrescription(false);
+          setPrintRequest(null);
+        }
+      });
+    return () => { active = false; };
+  }, [printRequest]);
+
   const choosePatient = (found: PatientLookup) => {
     setPatient(found);
     setPatientMatches([]);
@@ -234,11 +339,120 @@ export default function NewRecordScreen() {
     setError(null);
   };
 
+  const resetVisitDraft = () => {
+    setPatientCode('');
+    setPatient(null);
+    setPatientMatches([]);
+    setName('');
+    setPhone('');
+    setEmail('');
+    setDateOfBirth('');
+    setRelationship('');
+    setIsRelative(false);
+    setHeight('');
+    setWeight('');
+    setComplaint('');
+    setHistory('');
+    setDiagnosis('');
+    setPlan('');
+    setFee('');
+    setDiscount('0');
+    setAttachment(null);
+    setPrescriptionDraftItems([]);
+    setPrescriptionNotes('');
+  };
+
+  const savePrescriptionForVisit = async (pending: PendingPrescription) => {
+    const { prescriptions } = await apiGet<{ prescriptions: PrescriptionDocument[] }>(
+      'mt-prescriptions',
+      { patient_id: pending.body.patient_id },
+    );
+    const existing = prescriptions.find((item) => item.visit_id === pending.body.visit_id);
+    if (existing) return existing;
+    const created = await apiPost<{ id: string; prescribed_at: string }>(
+      'mt-prescriptions',
+      pending.body,
+    );
+    if (!created.id || !created.prescribed_at) {
+      throw new Error('The prescription was saved, but its identifier could not be read.');
+    }
+    return { ...pending.document, id: created.id, prescribed_at: created.prescribed_at };
+  };
+
+  const retryPrescriptionSave = async () => {
+    if (!pendingPrescription) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const prescription = await savePrescriptionForVisit(pendingPrescription);
+      setSavedPrescription(prescription);
+      setSavedPrescriptionItems(pendingPrescription.body.items);
+      setPendingPrescription(null);
+      setSuccess(`Visit, bill and prescription RX-${prescription.id} are saved.`);
+    } catch (saveError) {
+      setError(`The visit and bill are saved, but the prescription could not be saved: ${saveError instanceof Error ? saveError.message : 'server error'}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const startPrescriptionEdit = () => {
+    if (!savedPrescription || !canUpdatePrescription) return;
+    setPrescriptionDraftItems(savedPrescriptionItems);
+    setPrescriptionNotes(savedPrescription.notes);
+    setDiagnosis(savedPrescription.diagnosis);
+    setPrescriptionEditing(true);
+    setError(null);
+  };
+
+  const savePrescriptionEdit = async () => {
+    if (!savedPrescription || !canUpdatePrescription) return;
+    if (prescriptionDraftItems.length === 0) {
+      showSaveError('Add at least one medicine or cancel prescription editing.');
+      return;
+    }
+    if (prescriptionDraftItems.some((item) => (
+      !prescriptionCatalog.some((medicine) => medicine.id === item.medicine_id
+        && medicine.doses.some((dose) => dose.id === item.dose_id))
+      || !item.frequency.trim()
+      || !item.duration.trim()
+    ))) {
+      showSaveError('Review each prescription medicine, approved dose, frequency and duration before saving.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await apiPut<{ updated: boolean }>('mt-prescriptions', {
+        clinic_id: savedPrescription.clinic_id,
+        patient_id: savedPrescription.patient_id,
+        visit_id: savedPrescription.visit_id,
+        diagnosis: diagnosis.trim(),
+        notes: prescriptionNotes.trim(),
+        items: prescriptionDraftItems,
+      }, { id: savedPrescription.id });
+      setSavedPrescription({
+        ...savedPrescription,
+        diagnosis: diagnosis.trim(),
+        notes: prescriptionNotes.trim(),
+        items: buildPrescriptionDocumentItems(prescriptionDraftItems),
+      });
+      setSavedPrescriptionItems(prescriptionDraftItems);
+      setPrescriptionEditing(false);
+      setSuccess(`Prescription RX-${savedPrescription.id} updated.`);
+    } catch (saveError) {
+      setError(`Could not update prescription: ${saveError instanceof Error ? saveError.message : 'server error'}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const saveRecord = async () => {
     if (!isBackendConfigured) {
       showSaveError('Connect the clinic workspace before creating a clinical record.');
       return;
     }
+    if (savedVisit) return;
     if (!clinicId) {
       showSaveError('Choose an active clinic location.');
       return;
@@ -261,16 +475,36 @@ export default function NewRecordScreen() {
       showSaveError('Choose a visit category and case type.');
       return;
     }
+    if (!fee.trim()) {
+      showSaveError('Enter the bill amount for this visit.');
+      return;
+    }
     const validMoney = (value: string) => value.trim() === '' || /^\d{1,10}(?:\.\d{1,2})?$/.test(value.trim());
-    if (!validMoney(fee) || !validMoney(discount) || !validMoney(amountPaid)) {
+    if (!validMoney(fee) || !validMoney(discount)) {
       showSaveError('Enter amounts with no more than two decimal places.');
       return;
     }
     const total = Number(fee || 0);
     const rebate = Number(discount || 0);
-    const received = Number(amountPaid || 0);
-    if (total < 0 || rebate < 0 || received < 0 || rebate > total || received > total - rebate) {
-      showSaveError('The discount and amount received must not exceed the bill total.');
+    if (total <= 0) {
+      showSaveError('The bill amount must be greater than zero.');
+      return;
+    }
+    if (rebate < 0 || rebate > total) {
+      showSaveError('The discount must not exceed the bill total.');
+      return;
+    }
+    if (prescriptionDraftItems.length > 0 && !canComposePrescription) {
+      showSaveError('You do not have permission to add a prescription to this visit.');
+      return;
+    }
+    if (prescriptionDraftItems.length > 0 && prescriptionDraftItems.some((item) => (
+      !prescriptionCatalog.some((medicine) => medicine.id === item.medicine_id
+        && medicine.doses.some((dose) => dose.id === item.dose_id))
+      || !item.frequency.trim()
+      || !item.duration.trim()
+    ))) {
+      showSaveError('Review each prescription medicine, approved dose, frequency and duration before saving.');
       return;
     }
     if ((height.trim() && (!Number.isFinite(Number(height)) || Number(height) <= 0 || Number(height) > 300))
@@ -278,15 +512,11 @@ export default function NewRecordScreen() {
       showSaveError('Enter a valid height in centimetres and weight in kilograms.');
       return;
     }
-    const paidAt = received > 0 ? goaDateTimeStorage(paymentDate, '12:00 PM') : null;
-    if (received > 0 && !paidAt) {
-      showSaveError('Enter a valid payment date in DD/MM/YYYY format.');
-      return;
-    }
-
     setBusy(true);
     setError(null);
     setSuccess(null);
+    let visitSaved = false;
+    let savedRecord: RecordResult | null = null;
     try {
       const data = await apiPost<RecordResult>('mt-module', {
         patient_name: name.trim(),
@@ -307,13 +537,14 @@ export default function NewRecordScreen() {
         clinical_notes: '',
         fee_amount: total,
         discount_amount: rebate,
-        amount_paid: received,
+        amount_paid: 0,
         fee_description: selectedCaseType.name,
-        payment_mode: received > 0 ? paymentMode : null,
-        payment_date: paidAt,
       }, { module: 'visits' });
       if (!isRecordResult(data)) throw new Error('The patient record was saved, but its generated identifiers could not be read.');
 
+      visitSaved = true;
+      savedRecord = data;
+      setSavedVisit(data);
       setSavedPatientId(data.patient_id);
       setSavedRecordId(data.bill_created ? data.record_id : null);
       setPatient({ id: data.patient_id, patient_code: data.patient_code, full_name: name.trim() });
@@ -329,38 +560,60 @@ export default function NewRecordScreen() {
 
       let billMessage = '';
       if (data.bill_created) {
-        billMessage = ` Bill ${data.invoice_number ?? ''} · total ₹${Number(data.amount ?? 0).toLocaleString('en-IN')} · received ₹${Number(data.amount_paid ?? 0).toLocaleString('en-IN')} · balance ₹${Number(data.balance_amount ?? 0).toLocaleString('en-IN')}.`;
+        billMessage = ` Bill ${data.invoice_number ?? ''} · total ₹${Number(data.amount ?? 0).toLocaleString('en-IN')}. Record payment from the bill when ready.`;
       }
 
       const savedMessage = `Record saved · Patient ID ${data.patient_code}.${billMessage}`;
-      setSuccess(savedMessage);
+      if (prescriptionDraftItems.length > 0) {
+        const clinicName = clinics.find((item) => item.id === clinicId)?.name ?? clinicBrand.clinicName;
+        const documentItems = buildPrescriptionDocumentItems(prescriptionDraftItems);
+        const pending: PendingPrescription = {
+          body: {
+            clinic_id: clinicId,
+            patient_id: data.patient_id,
+            visit_id: data.record_id,
+            diagnosis: diagnosis.trim(),
+            notes: prescriptionNotes.trim(),
+            items: prescriptionDraftItems,
+          },
+          document: {
+            patient_id: data.patient_id,
+            patient_name: name.trim(),
+            patient_code: data.patient_code,
+            date_of_birth: birthDate,
+            clinic_id: clinicId,
+            clinic_name: clinicName,
+            visit_id: data.record_id,
+            prescriber_name: null,
+            diagnosis: diagnosis.trim(),
+            notes: prescriptionNotes.trim(),
+            items: documentItems,
+          },
+        };
+        setPendingPrescription(pending);
+        try {
+          const prescription = await savePrescriptionForVisit(pending);
+          setSavedPrescription(prescription);
+          setSavedPrescriptionItems(prescriptionDraftItems);
+          setPendingPrescription(null);
+          setSuccess(`${savedMessage} Prescription RX-${prescription.id} saved.`);
+        } catch (prescriptionError) {
+          setSuccess(savedMessage);
+          setError(`The visit and bill are saved, but the prescription could not be saved: ${prescriptionError instanceof Error ? prescriptionError.message : 'server error'}`);
+          return;
+        }
+      } else {
+        setSuccess(`${savedMessage} No prescription was added.`);
+      }
       if (attachmentWarning) setError(attachmentWarning);
-      Alert.alert(
-        attachmentWarning ? 'Visit saved with a warning' : 'Visit saved',
-        attachmentWarning ? `${savedMessage}\n${attachmentWarning}` : savedMessage,
-      );
-      setPatientCode('');
-      setPatient(null);
-      setName('');
-      setPhone('');
-      setEmail('');
-      setDateOfBirth('');
-      setRelationship('');
-      setIsRelative(false);
-      setHeight('');
-      setWeight('');
-      setComplaint('');
-      setHistory('');
-      setDiagnosis('');
-      setPlan('');
-      setFee('');
-      setDiscount('0');
-      setAmountPaid('');
-      setPaymentDate(goaDateInput());
-      setAttachment(null);
     } catch (saveError) {
       const message = saveError instanceof Error ? saveError.message : 'Could not save this patient record.';
-      showSaveError(message);
+      if (visitSaved) {
+        setSuccess(`Visit saved · Patient ID ${savedRecord?.patient_code ?? ''}.`);
+        setError(`The visit was saved, but another step failed: ${message}`);
+      } else {
+        showSaveError(message);
+      }
     } finally {
       setBusy(false);
     }
@@ -369,24 +622,76 @@ export default function NewRecordScreen() {
   return (
     <StaffArea active="New record" title="Add a patient record">
       <View style={styles.content}>
+        <View pointerEvents="none" style={styles.qrGenerator}>
+          <QRCode
+            getRef={(ref) => { qrRef.current = ref; }}
+            value={printRequest ? `${clinicBrand.id}:prescription:${printRequest.id}` : `${clinicBrand.id}:prescription:ready`}
+            size={128}
+            color={theme.color.ink}
+            backgroundColor={theme.color.white}
+          />
+        </View>
         {error ? <Notice tone="error">{error}</Notice> : null}
         {success ? <Notice tone="success">{success}</Notice> : null}
         {savedPatientId ? (
           <Card style={styles.savedCard}>
             <View style={styles.savedIcon}><Check size={18} color={theme.color.green} /></View>
             <View style={styles.savedCopy}>
-              <Text style={styles.savedTitle}>Patient history is ready</Text>
-              <Text style={styles.savedText}>The patient ID is saved for future visits at any clinic.</Text>
+              <Text style={styles.savedTitle}>Visit saved · {savedVisit?.patient_code ?? ''}</Text>
+              <Text style={styles.savedText}>
+                {savedPrescription ? `Prescription RX-${savedPrescription.id} is linked to this visit.` : 'The patient history and visit bill are ready.'}
+              </Text>
             </View>
             <View style={styles.savedActions}>
               {savedRecordId ? (
                 <AppButton compact variant="outline" onPress={() => router.push({ pathname: '/admin/bill/[recordId]', params: { recordId: savedRecordId } })}>
-                  Open bill
+                  Bill PDF & details
                 </AppButton>
+              ) : null}
+              {savedPrescription ? (
+                <>
+                  {canUpdatePrescription && !prescriptionEditing ? (
+                    <AppButton compact variant="outline" onPress={startPrescriptionEdit}>
+                      Edit prescription
+                    </AppButton>
+                  ) : null}
+                  <AppButton
+                    compact
+                    variant="outline"
+                    disabled={printingPrescription}
+                    icon={<FileDown size={15} color={theme.color.ink} />}
+                    onPress={() => {
+                      setPrintingPrescription(true);
+                      setPrintRequest(savedPrescription);
+                    }}
+                  >
+                    {printingPrescription ? 'Preparing PDF…' : 'Prescription PDF'}
+                  </AppButton>
+                </>
               ) : null}
               <AppButton compact variant="outline" onPress={() => router.push({ pathname: '/admin/patient/[id]', params: { id: savedPatientId } })}>
                 Open history
               </AppButton>
+              {!pendingPrescription ? (
+                <AppButton
+                  compact
+                  variant="outline"
+                  onPress={() => {
+                    resetVisitDraft();
+                    setSavedVisit(null);
+                    setSavedPatientId(null);
+                    setSavedRecordId(null);
+                    setSavedPrescription(null);
+                    setSavedPrescriptionItems([]);
+                    setPrescriptionEditing(false);
+                    setPrescriptionDraftItems([]);
+                    setSuccess(null);
+                    setError(null);
+                  }}
+                >
+                  Start another visit
+                </AppButton>
+              ) : null}
             </View>
           </Card>
         ) : null}
@@ -525,62 +830,85 @@ export default function NewRecordScreen() {
           {attachment?.fileName ? <Text style={styles.attachmentName}>{attachment.fileName}</Text> : null}
         </Card>
 
+        {canComposePrescription || prescriptionEditing ? (
+          <VisitPrescriptionComposer
+            catalog={prescriptionCatalog}
+            items={prescriptionDraftItems}
+            onItemsChange={setPrescriptionDraftItems}
+            notes={prescriptionNotes}
+            onNotesChange={setPrescriptionNotes}
+            disabled={(Boolean(savedVisit) && !prescriptionEditing) || busy}
+          />
+        ) : prescriptionAccessError ? (
+          <Card style={styles.card}>
+            <View style={styles.cardHeading}>
+              <View style={styles.sectionIcon}><FilePlus2 size={16} color={theme.color.green} /></View>
+              <View>
+                <Text style={styles.sectionTitle}>Prescription access</Text>
+                <Text style={styles.sectionHint}>A prescription can be added to this visit when the required permissions are granted.</Text>
+              </View>
+            </View>
+            <Notice tone="info">{prescriptionAccessError}</Notice>
+          </Card>
+        ) : null}
+        {canManagePrescriptionMaster ? (
+          <AppButton
+            variant="outline"
+            onPress={() => router.push('/admin/prescriptions' as never)}
+            icon={<FilePlus2 size={16} color={theme.color.ink} />}
+          >
+            Manage medicines & doses separately
+          </AppButton>
+        ) : null}
+
         <Card style={styles.card}>
           <View style={styles.cardHeading}>
             <View style={[styles.sectionIcon, styles.sectionIconGold]}><Text style={styles.rupee}>₹</Text></View>
-            <View><Text style={styles.sectionTitle}>Visit payment</Text><Text style={styles.sectionHint}>Enter the bill and amount received. The outstanding balance updates automatically.</Text></View>
+            <View><Text style={styles.sectionTitle}>Visit bill</Text><Text style={styles.sectionHint}>The bill is created with the visit. Record payment afterward from the bill details.</Text></View>
           </View>
           <View style={[styles.twoFields, compact && styles.twoFieldsCompact]}>
             <View style={styles.fieldColumn}>
-              <Field label="Bill amount (INR)" value={fee} onChangeText={setFee} placeholder="0.00" keyboardType="decimal-pad" />
+              <Field label="Bill amount (INR) · required" value={fee} onChangeText={setFee} placeholder="Enter bill amount" keyboardType="decimal-pad" editable={!savedVisit} />
             </View>
             <View style={styles.fieldColumn}>
-              <Field label="Discount (INR)" value={discount} onChangeText={setDiscount} placeholder="0.00" keyboardType="decimal-pad" />
+              <Field label="Discount (INR)" value={discount} onChangeText={setDiscount} placeholder="0.00" keyboardType="decimal-pad" editable={!savedVisit} />
             </View>
-          </View>
-          <View style={[styles.twoFields, compact && styles.twoFieldsCompact]}>
-            <View style={styles.fieldColumn}>
-              <Field label="Amount received (INR)" value={amountPaid} onChangeText={setAmountPaid} placeholder="0.00" keyboardType="decimal-pad" />
-            </View>
-            {receivedAmount > 0 ? (
-              <View style={styles.fieldColumn}>
-                <DateTimeField label="Payment date" mode="date" value={paymentDate} onChangeText={setPaymentDate} placeholder="05/11/2026" />
-              </View>
-            ) : null}
           </View>
           <View style={styles.paymentPreview}>
             <View style={styles.paymentPreviewItem}>
-              <Text style={styles.paymentPreviewLabel}>Net bill</Text>
+              <Text style={styles.paymentPreviewLabel}>Bill total</Text>
               <Text style={styles.paymentPreviewAmount}>₹{netAmount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</Text>
             </View>
-            <View style={styles.paymentPreviewItem}>
-              <Text style={styles.paymentPreviewLabel}>Received</Text>
-              <Text style={styles.paymentPreviewReceived}>₹{receivedAmount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</Text>
-            </View>
-            <View style={styles.paymentPreviewItem}>
-              <Text style={styles.paymentPreviewLabel}>Pending</Text>
-              <Text style={styles.paymentPreviewPending}>₹{pendingAmount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</Text>
-            </View>
           </View>
-          {receivedAmount > 0 ? (
-            <>
-              <Text style={styles.fieldLabel}>Mode of payment</Text>
-              <View style={styles.paymentOptions}>
-                {([
-                  { value: 'cash', label: 'Cash' },
-                  { value: 'online', label: 'Online' },
-                ] as const).map((option) => (
-                  <Pressable key={option.value} onPress={() => setPaymentMode(option.value)} style={[styles.paymentOption, paymentMode === option.value && styles.paymentOptionActive]}>
-                    <Text style={[styles.paymentOptionText, paymentMode === option.value && styles.paymentOptionTextActive]}>{option.label}</Text>
-                  </Pressable>
-                ))}
-              </View>
-            </>
-          ) : null}
         </Card>
-        <AppButton onPress={() => void saveRecord()} disabled={busy}>
-          {busy ? 'Saving securely…' : 'Save patient history'}
-        </AppButton>
+        {prescriptionEditing ? (
+          <View style={styles.savedActions}>
+            <AppButton onPress={() => void savePrescriptionEdit()} disabled={busy}>
+              {busy ? 'Saving prescription…' : 'Save prescription changes'}
+            </AppButton>
+            <AppButton
+              variant="outline"
+              onPress={() => {
+                setPrescriptionDraftItems(savedPrescriptionItems);
+                setPrescriptionNotes(savedPrescription?.notes ?? '');
+                setDiagnosis(savedPrescription?.diagnosis ?? '');
+                setPrescriptionEditing(false);
+                setError(null);
+              }}
+              disabled={busy}
+            >
+              Cancel editing
+            </AppButton>
+          </View>
+        ) : pendingPrescription ? (
+          <AppButton onPress={() => void retryPrescriptionSave()} disabled={busy}>
+            {busy ? 'Saving prescription…' : 'Retry prescription save'}
+          </AppButton>
+        ) : !savedVisit ? (
+          <AppButton onPress={() => void saveRecord()} disabled={busy}>
+            {busy ? 'Saving visit, bill & prescription…' : prescriptionDraftItems.length > 0 ? 'Create visit, bill & prescription' : 'Create visit & bill'}
+          </AppButton>
+        ) : null}
         <Text style={styles.footerNote}>Records are private to authorised clinical staff. Uploaded attachments are stored in a private bucket.</Text>
       </View>
     </StaffArea>
@@ -589,6 +917,7 @@ export default function NewRecordScreen() {
 
 const styles = StyleSheet.create({
   content: { gap: 16, paddingBottom: 40 },
+  qrGenerator: { position: 'absolute', top: 0, left: -10000, width: 128, height: 128 },
   card: { padding: 16 },
   cardHeading: { flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 17 },
   sectionIcon: { width: 36, height: 36, borderRadius: 13, backgroundColor: theme.color.mint, alignItems: 'center', justifyContent: 'center' },

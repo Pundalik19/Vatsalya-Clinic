@@ -10,7 +10,9 @@ export const clinicModules = [
 
 export type ClinicModule = (typeof clinicModules)[number];
 export type ClinicPermissionAction = 'view' | 'create' | 'update' | 'delete';
-export type ClinicModulePermissions = Record<ClinicPermissionAction, boolean>;
+export type ClinicModulePermissions = Record<ClinicPermissionAction, boolean> & {
+  master_manage?: boolean;
+};
 
 export type ClinicUpcomingAppointment = {
   id: string | number;
@@ -29,7 +31,7 @@ export function formatPatientDisplayId(value: number | string | null | undefined
 }
 
 export type ClinicDashboard = {
-  tenant: { name: string; role: string };
+  tenant: { id: string; slug: string; name: string; role: string };
   counts: Record<ClinicModule, number | null>;
   overview?: {
     appointmentsToday: number | null;
@@ -47,5 +49,5 @@ export type ClinicDashboard = {
     expensesTotal: number | string | null;
   };
   permissions?: Record<ClinicModule, ClinicModulePermissions>;
-  sharedPermissions?: Record<'clinics.view' | 'audit.view', boolean>;
+  sharedPermissions?: Record<'clinics.view' | 'audit.view' | 'reports.view', boolean>;
 };

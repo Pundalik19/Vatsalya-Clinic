@@ -49,6 +49,85 @@ function pc_mt_patient_exists(PDO $db, string $tenantId, string $patientId): boo
     return (bool)$query->fetchColumn();
 }
 
+function pc_mt_validate_appointment_slot(
+    PDO $db,
+    string $tenantId,
+    string $clinicId,
+    string $appointmentAt,
+    ?string $excludeAppointmentId = null,
+): void {
+    $clinicLock = $db->prepare(
+        'SELECT slot_duration_minutes, appointments_per_slot FROM clinics
+         WHERE id = ? AND tenant_id = ? AND is_active = 1 FOR UPDATE'
+    );
+    $clinicLock->execute([$clinicId, $tenantId]);
+    $clinicSettings = $clinicLock->fetch();
+    if (!$clinicSettings) {
+        throw new ApiError('The selected clinic is not available in this workspace.', 404);
+    }
+    $slotMinutes = (int)$clinicSettings['slot_duration_minutes'];
+    $slotCapacity = (int)$clinicSettings['appointments_per_slot'];
+    if (!in_array($slotMinutes, [15, 30], true) || $slotCapacity < 1 || $slotCapacity > 100) {
+        throw new ApiError('The clinic appointment settings are invalid. Please contact the clinic.', 503);
+    }
+
+    $appointmentUtc = new DateTimeImmutable($appointmentAt, new DateTimeZone('UTC'));
+    $localStart = $appointmentUtc->setTimezone(new DateTimeZone('Asia/Kolkata'));
+    if ($localStart->format('s') !== '00' || $localStart->format('u') !== '000000') {
+        throw new ApiError('Choose an appointment time on a clinic slot.', 422);
+    }
+    $localEnd = $localStart->modify("+{$slotMinutes} minutes");
+    $scheduleQuery = $db->prepare(
+        'SELECT opens_at FROM clinic_schedules
+         WHERE tenant_id = ? AND clinic_id = ? AND day_of_week = ? AND is_active = 1
+           AND opens_at <= ? AND closes_at >= ? LIMIT 1'
+    );
+    $scheduleQuery->execute([
+        $tenantId,
+        $clinicId,
+        (int)$localStart->format('N'),
+        $localStart->format('H:i:s'),
+        $localEnd->format('H:i:s'),
+    ]);
+    $schedule = $scheduleQuery->fetch();
+    if (!$schedule) {
+        throw new ApiError('The selected time is outside this clinic’s saved schedule.', 422);
+    }
+    [$openHour, $openMinute] = array_map('intval', explode(':', substr((string)$schedule['opens_at'], 0, 5)));
+    $minutesFromOpen = ((int)$localStart->format('H') * 60 + (int)$localStart->format('i'))
+        - ($openHour * 60 + $openMinute);
+    if ($minutesFromOpen < 0 || $minutesFromOpen % $slotMinutes !== 0) {
+        throw new ApiError("Choose a clinic's {$slotMinutes}-minute appointment slot.", 422);
+    }
+
+    $slotStartUtc = $appointmentUtc->format('Y-m-d H:i:s');
+    $slotEndUtc = $localEnd->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s');
+    $blockQuery = $db->prepare(
+        'SELECT 1 FROM appointment_blocks
+         WHERE tenant_id = ? AND (clinic_id IS NULL OR clinic_id = ?)
+           AND starts_at < ? AND ends_at > ? LIMIT 1'
+    );
+    $blockQuery->execute([$tenantId, $clinicId, $slotEndUtc, $slotStartUtc]);
+    if ($blockQuery->fetchColumn()) {
+        throw new ApiError('The doctor is unavailable at the selected time. Choose another slot.', 409);
+    }
+
+    $excludeSql = $excludeAppointmentId === null ? '' : ' AND id <> ?';
+    $count = $db->prepare(
+        "SELECT COUNT(*) FROM appointments
+         WHERE tenant_id = ? AND clinic_id = ? AND appointment_at >= ? AND appointment_at < ?
+           AND status IN ('confirmed', 'completed', 'no_show'){$excludeSql}"
+    );
+    $countParams = [$tenantId, $clinicId, $slotStartUtc, $slotEndUtc];
+    if ($excludeAppointmentId !== null) {
+        $countParams[] = $excludeAppointmentId;
+    }
+    $count->execute($countParams);
+    if ((int)$count->fetchColumn() >= $slotCapacity) {
+        throw new ApiError('This appointment slot is full. Please choose another time.', 409);
+    }
+}
+
 function pc_mt_datetime(array $body, string $key): string
 {
     $value = pc_mt_string($body, $key, 40);
@@ -218,36 +297,8 @@ function pc_mt_create_appointment(PDO $db, array $user, array $tenant, array $co
         throw new ApiError('Appointments must be scheduled for a future time.');
     }
     $appointmentLocal = $appointmentUtc->setTimezone(new DateTimeZone('Asia/Kolkata'));
-    $minute = (int)$appointmentLocal->format('i');
-    if ($minute % 30 !== 0 || $appointmentLocal->format('s') !== '00') {
-        throw new ApiError('Choose a clinic appointment time on a 30-minute slot.');
-    }
-    $scheduleQuery = $db->prepare(
-        'SELECT 1 FROM clinic_schedules
-         WHERE tenant_id = ? AND clinic_id = ? AND day_of_week = ? AND is_active = 1
-           AND opens_at <= ? AND closes_at > ?
-         LIMIT 1'
-    );
-    $localTime = $appointmentLocal->format('H:i:s');
-    $scheduleQuery->execute([
-        $tenant['id'], $clinicId, (int)$appointmentLocal->format('N'), $localTime, $localTime,
-    ]);
-    if (!$scheduleQuery->fetchColumn()) {
-        throw new ApiError('The selected time is outside this clinic’s saved schedule.', 422);
-    }
-    $blockQuery = $db->prepare(
-        'SELECT 1 FROM appointment_blocks
-         WHERE tenant_id = ? AND (clinic_id IS NULL OR clinic_id = ?)
-           AND starts_at < ? AND ends_at > ? LIMIT 1'
-    );
-    $blockQuery->execute([
-        $tenant['id'],
-        $clinicId,
-        $appointmentUtc->modify('+30 minutes')->format('Y-m-d H:i:s'),
-        $appointmentAt,
-    ]);
-    if ($blockQuery->fetchColumn()) {
-        throw new ApiError('The doctor is unavailable at the selected time. Choose another slot.', 409);
+    if ($appointmentLocal->format('s') !== '00' || $appointmentLocal->format('u') !== '000000') {
+        throw new ApiError('Choose an appointment time on a clinic slot.');
     }
     $id = '';
     $fields = ['clinic_id', 'patient_id', 'appointment_at', 'service_type', 'specialty', 'doctor_user_id'];
@@ -261,6 +312,7 @@ function pc_mt_create_appointment(PDO $db, array $user, array $tenant, array $co
             $db, $config, &$id, &$patientId, $tenant, $user, $clinicId, $patientName, $patientPhone,
             $patientEmail, $patientBirthDate, &$patientCode, $appointmentAt, $service, $specialty, $doctorId
         ): void {
+            pc_mt_validate_appointment_slot($db, (string)$tenant['id'], $clinicId, $appointmentAt);
             if ($patientId === null) {
                 $patientInsert = $db->prepare(
                     'INSERT INTO patients
@@ -342,18 +394,24 @@ function pc_mt_create_visit(PDO $db, array $user, array $tenant, array $config, 
     $grossRaw = $body['fee_amount'] ?? null;
     $discountRaw = $body['discount_amount'] ?? 0;
     $paidRaw = $body['amount_paid'] ?? 0;
+    if ($grossRaw === null || $grossRaw === '') {
+        throw new ApiError('Enter the bill amount for this visit.');
+    }
     foreach ([$discountRaw, $paidRaw] as $value) {
         if (!is_numeric($value) || !is_finite((float)$value) || (float)$value < 0 || (float)$value > 9999999999.99) {
             throw new ApiError('Enter valid non-negative bill, discount, and paid amounts.');
         }
     }
-    if ($grossRaw !== null && $grossRaw !== '' && (
+    if (
         !is_numeric($grossRaw) || !is_finite((float)$grossRaw)
         || (float)$grossRaw < 0 || (float)$grossRaw > 9999999999.99
-    )) {
+    ) {
         throw new ApiError('Enter a valid non-negative bill amount.');
     }
-    $gross = $grossRaw === null || $grossRaw === '' ? 0.0 : round((float)$grossRaw, 2);
+    $gross = round((float)$grossRaw, 2);
+    if ($gross <= 0.0) {
+        throw new ApiError('The bill amount must be greater than zero.');
+    }
     $discount = round((float)$discountRaw, 2);
     $paid = round((float)$paidRaw, 2);
     if ($discount > $gross || $paid > $gross - $discount) {
@@ -640,6 +698,72 @@ function pc_mt_insert_prescription_template_items(
     }
 }
 
+function pc_mt_prescription_items(mixed $items): array
+{
+    if (!is_array($items) || $items === [] || count($items) > 30) {
+        throw new ApiError('Add between 1 and 30 prescription items.');
+    }
+    $validated = [];
+    foreach ($items as $item) {
+        if (!is_array($item)) {
+            throw new ApiError('Each prescription item must include a selected medicine and dose.');
+        }
+        $validated[] = [
+            'medicine_id' => pc_mt_string($item, 'medicine_id', 20),
+            'dose_id' => pc_mt_string($item, 'dose_id', 20),
+            'frequency' => pc_mt_string($item, 'frequency', 100),
+            'duration' => pc_mt_string($item, 'duration', 100),
+            'instructions' => pc_mt_string($item, 'instructions', 500, false) ?? '',
+        ];
+    }
+    return $validated;
+}
+
+function pc_mt_insert_prescription_items(
+    PDO $db,
+    string $tenantId,
+    string $prescriptionId,
+    array $items,
+): void {
+    $masterQuery = $db->prepare(
+        'SELECT m.name, m.strength, m.dosage_form, d.dose_label
+         FROM tenant_prescription_medicines m
+         JOIN tenant_prescription_doses d
+           ON d.medicine_id = m.id AND d.tenant_id = m.tenant_id
+         WHERE m.id = ? AND d.id = ? AND m.tenant_id = ?
+           AND m.is_active = 1 AND d.is_active = 1
+         FOR UPDATE'
+    );
+    $insert = $db->prepare(
+        'INSERT INTO prescription_items
+         (tenant_id, prescription_id, medicine_id, dose_id, medicine_name_snapshot,
+          strength_snapshot, dosage_form_snapshot, dose_snapshot, frequency, duration,
+          instructions, sort_order)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    );
+    foreach ($items as $index => $item) {
+        $masterQuery->execute([$item['medicine_id'], $item['dose_id'], $tenantId]);
+        $master = $masterQuery->fetch();
+        if (!$master) {
+            throw new ApiError('One of the selected medicines or doses is no longer active. Refresh and review the prescription.');
+        }
+        $insert->execute([
+            $tenantId,
+            $prescriptionId,
+            $item['medicine_id'],
+            $item['dose_id'],
+            $master['name'],
+            $master['strength'],
+            $master['dosage_form'],
+            $master['dose_label'],
+            $item['frequency'],
+            $item['duration'],
+            $item['instructions'],
+            $index + 1,
+        ]);
+    }
+}
+
 function pc_mt_prescription_route(PDO $db, array $config, string $action, string $method): bool
 {
     if (!in_array($action, [
@@ -852,7 +976,7 @@ function pc_mt_prescription_route(PDO $db, array $config, string $action, string
     }
 
     if ($action === 'mt-prescription-medicines' && $method === 'POST') {
-        $tenant = pc_mt_require_permission($db, $user, 'prescriptions.create');
+        $tenant = pc_mt_require_permission($db, $user, 'prescriptions.master.manage');
         $body = pc_body();
         $name = pc_mt_string($body, 'name', 120);
         $strength = pc_mt_string($body, 'strength', 80, false) ?? '';
@@ -880,7 +1004,7 @@ function pc_mt_prescription_route(PDO $db, array $config, string $action, string
     }
 
     if ($action === 'mt-prescription-doses' && $method === 'POST') {
-        $tenant = pc_mt_require_permission($db, $user, 'prescriptions.create');
+        $tenant = pc_mt_require_permission($db, $user, 'prescriptions.master.manage');
         $body = pc_body();
         $medicineId = pc_mt_string($body, 'medicine_id', 20);
         $label = pc_mt_string($body, 'dose_label', 80);
@@ -941,7 +1065,7 @@ function pc_mt_prescription_route(PDO $db, array $config, string $action, string
             $ids = array_map(static fn(array $row): string => (string)$row['id'], $prescriptions);
             $placeholders = implode(',', array_fill(0, count($ids), '?'));
             $itemsQuery = $db->prepare(
-                'SELECT prescription_id, medicine_name_snapshot AS medicine_name,
+                'SELECT prescription_id, medicine_id, dose_id, medicine_name_snapshot AS medicine_name,
                         strength_snapshot AS strength, dosage_form_snapshot AS dosage_form,
                         dose_snapshot AS dose_label, frequency, duration, instructions, sort_order
                  FROM prescription_items
@@ -952,6 +1076,8 @@ function pc_mt_prescription_route(PDO $db, array $config, string $action, string
             $itemsByPrescription = [];
             foreach ($itemsQuery->fetchAll() as $item) {
                 $itemsByPrescription[(string)$item['prescription_id']][] = [
+                    'medicine_id' => (string)$item['medicine_id'],
+                    'dose_id' => (string)$item['dose_id'],
                     'medicine_name' => $item['medicine_name'],
                     'strength' => $item['strength'],
                     'dosage_form' => $item['dosage_form'],
@@ -995,23 +1121,7 @@ function pc_mt_prescription_route(PDO $db, array $config, string $action, string
         }
         $diagnosis = pc_mt_string($body, 'diagnosis', 255, false) ?? '';
         $notes = pc_mt_string($body, 'notes', 4000, false) ?? '';
-        $items = $body['items'] ?? null;
-        if (!is_array($items) || count($items) < 1 || count($items) > 30) {
-            throw new ApiError('Add between 1 and 30 prescription items.');
-        }
-        $validatedItems = [];
-        foreach ($items as $item) {
-            if (!is_array($item)) {
-                throw new ApiError('Each prescription item must include a selected medicine and dose.');
-            }
-            $validatedItems[] = [
-                'medicine_id' => pc_mt_string($item, 'medicine_id', 20),
-                'dose_id' => pc_mt_string($item, 'dose_id', 20),
-                'frequency' => pc_mt_string($item, 'frequency', 100),
-                'duration' => pc_mt_string($item, 'duration', 100),
-                'instructions' => pc_mt_string($item, 'instructions', 500, false) ?? '',
-            ];
-        }
+        $validatedItems = pc_mt_prescription_items($body['items'] ?? null);
         $prescribedAt = gmdate('Y-m-d H:i:s');
         $id = '';
         pc_mt_audited_mutation(
@@ -1046,41 +1156,195 @@ function pc_mt_prescription_route(PDO $db, array $config, string $action, string
                     $prescribedAt, $diagnosis, $notes,
                 ]);
                 $id = (string)$db->lastInsertId();
-                $masterQuery = $db->prepare(
-                    'SELECT m.name, m.strength, m.dosage_form, d.dose_label
-                     FROM tenant_prescription_medicines m
-                     JOIN tenant_prescription_doses d
-                       ON d.medicine_id = m.id AND d.tenant_id = m.tenant_id
-                     WHERE m.id = ? AND d.id = ? AND m.tenant_id = ?
-                       AND m.is_active = 1 AND d.is_active = 1
-                     FOR UPDATE'
-                );
-                $itemInsert = $db->prepare(
-                    'INSERT INTO prescription_items
-                     (tenant_id, prescription_id, medicine_id, dose_id, medicine_name_snapshot,
-                      strength_snapshot, dosage_form_snapshot, dose_snapshot, frequency, duration,
-                      instructions, sort_order)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-                );
-                foreach ($validatedItems as $index => $item) {
-                    $masterQuery->execute([$item['medicine_id'], $item['dose_id'], $tenant['id']]);
-                    $master = $masterQuery->fetch();
-                    if (!$master) {
-                        throw new ApiError('One of the selected medicines or doses is no longer active. Refresh and review the prescription.');
-                    }
-                    $itemInsert->execute([
-                        $tenant['id'], $id, $item['medicine_id'], $item['dose_id'],
-                        $master['name'], $master['strength'], $master['dosage_form'],
-                        $master['dose_label'], $item['frequency'], $item['duration'],
-                        $item['instructions'], $index + 1,
-                    ]);
-                }
+                pc_mt_insert_prescription_items($db, (string)$tenant['id'], $id, $validatedItems);
             },
         );
         pc_json(['id' => $id, 'prescribed_at' => $prescribedAt], 201);
     }
 
+    if ($action === 'mt-prescriptions' && $method === 'PUT') {
+        $tenant = pc_mt_require_permission($db, $user, 'prescriptions.update');
+        pc_mt_require_permission($db, $user, 'patients.view');
+        $id = pc_mt_string($_GET, 'id', 20);
+        $body = pc_body();
+        $diagnosis = pc_mt_string($body, 'diagnosis', 255, false) ?? '';
+        $notes = pc_mt_string($body, 'notes', 4000, false) ?? '';
+        $items = pc_mt_prescription_items($body['items'] ?? null);
+        pc_mt_audited_mutation(
+            $db,
+            $user,
+            $tenant,
+            $config,
+            'prescription.updated',
+            'prescription',
+            $id,
+            ['diagnosis', 'notes', 'items'],
+            static function () use ($db, $user, $tenant, $id, $diagnosis, $notes, $items): void {
+                $find = $db->prepare(
+                    'SELECT visit_id FROM prescriptions
+                     WHERE id = ? AND tenant_id = ? FOR UPDATE'
+                );
+                $find->execute([$id, $tenant['id']]);
+                $prescription = $find->fetch();
+                if (!$prescription) {
+                    throw new ApiError('This prescription is not available in this clinic.', 404);
+                }
+                if ($prescription['visit_id'] !== null) {
+                    pc_mt_require_permission($db, $user, 'visits.view');
+                }
+                $db->prepare(
+                    'UPDATE prescriptions SET diagnosis = ?, notes = ?
+                     WHERE id = ? AND tenant_id = ?'
+                )->execute([$diagnosis, $notes, $id, $tenant['id']]);
+                $db->prepare(
+                    'DELETE FROM prescription_items WHERE prescription_id = ? AND tenant_id = ?'
+                )->execute([$id, $tenant['id']]);
+                pc_mt_insert_prescription_items($db, (string)$tenant['id'], $id, $items);
+            },
+        );
+        pc_json(['id' => $id, 'updated' => true]);
+    }
+
     throw new ApiError('This prescription operation is not supported.', 405);
+}
+
+function pc_mt_report_route(PDO $db, array $config, string $action, string $method): bool
+{
+    if ($action !== 'mt-clinic-reports') {
+        return false;
+    }
+    if ($method !== 'GET') {
+        throw new ApiError('Clinic reports require GET.', 405);
+    }
+
+    $user = pc_user($db);
+    $tenant = pc_mt_require_permission($db, $user, 'reports.view');
+    pc_mt_require_permission($db, $user, 'appointments.view');
+    pc_mt_require_permission($db, $user, 'revenue.view');
+    pc_mt_require_permission($db, $user, 'expenses.view');
+
+    $fromDate = trim((string)($_GET['start_date'] ?? ''));
+    $toDate = trim((string)($_GET['end_date'] ?? ''));
+    $zone = new DateTimeZone('Asia/Kolkata');
+    $from = DateTimeImmutable::createFromFormat('!Y-m-d', $fromDate, $zone);
+    $to = DateTimeImmutable::createFromFormat('!Y-m-d', $toDate, $zone);
+    $fromErrors = DateTimeImmutable::getLastErrors();
+    $toErrors = DateTimeImmutable::getLastErrors();
+    if (
+        $from === false || $from->format('Y-m-d') !== $fromDate
+        || $to === false || $to->format('Y-m-d') !== $toDate
+        || ($fromErrors !== false && ($fromErrors['warning_count'] > 0 || $fromErrors['error_count'] > 0))
+        || ($toErrors !== false && ($toErrors['warning_count'] > 0 || $toErrors['error_count'] > 0))
+        || $fromDate > $toDate
+    ) {
+        throw new ApiError('Choose a valid report date range.');
+    }
+    $rangeStart = $from->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s');
+    $rangeEnd = $to->modify('+1 day')->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s');
+    $tenantId = (string)$tenant['id'];
+
+    $revenueQuery = $db->prepare(
+        'SELECT r.id, r.invoice_number, r.amount, r.gross_amount, r.discount_amount,
+                r.amount_paid, r.balance_amount, r.doctor_percentage, r.doctor_share,
+                r.description, r.payment_status, r.payment_mode, r.paid_at, r.payment_remarks,
+                r.created_at, pr.visited_at, p.full_name AS patient_name,
+                p.patient_code, p.phone AS patient_phone,
+                c.id AS clinic_id, c.name AS clinic_name
+         FROM revenue_entries r
+         LEFT JOIN patient_records pr ON pr.id = r.record_id AND pr.tenant_id = r.tenant_id
+         LEFT JOIN clinics c ON c.id = r.clinic_id AND c.tenant_id = r.tenant_id
+         LEFT JOIN patients p ON p.id = r.patient_id AND p.tenant_id = r.tenant_id
+         WHERE r.tenant_id = ? AND ((r.paid_at >= ? AND r.paid_at < ?) OR r.payment_status = \'pending\')
+         ORDER BY r.paid_at DESC LIMIT 2500'
+    );
+    $revenueQuery->execute([$tenantId, $rangeStart, $rangeEnd]);
+    $entries = pc_iso_rows($revenueQuery->fetchAll(), ['created_at', 'visited_at', 'paid_at']);
+    foreach ($entries as &$entry) {
+        $entry['clinics'] = $entry['clinic_id'] === null
+            ? null
+            : ['id' => (string)$entry['clinic_id'], 'name' => (string)$entry['clinic_name']];
+        unset($entry['clinic_id'], $entry['clinic_name']);
+    }
+    unset($entry);
+
+    $expenseQuery = $db->prepare(
+        'SELECT e.id, e.category, e.description, e.amount, e.spent_at,
+                c.id AS clinic_id, c.name AS clinic_name
+         FROM expenses e
+         LEFT JOIN clinics c ON c.id = e.clinic_id AND c.tenant_id = e.tenant_id
+         WHERE e.tenant_id = ? AND e.spent_at >= ? AND e.spent_at < ?
+         ORDER BY e.spent_at DESC LIMIT 2500'
+    );
+    $expenseQuery->execute([$tenantId, $rangeStart, $rangeEnd]);
+    $expenses = $expenseQuery->fetchAll();
+    foreach ($expenses as &$expense) {
+        $expense['spent_at'] = pc_iso((string)$expense['spent_at']);
+        $expense['clinics'] = $expense['clinic_id'] === null
+            ? null
+            : ['id' => (string)$expense['clinic_id'], 'name' => (string)$expense['clinic_name']];
+        unset($expense['clinic_id'], $expense['clinic_name']);
+    }
+    unset($expense);
+
+    $incomeQuery = $db->prepare(
+        'SELECT id, source, description, amount, received_at
+         FROM other_income_entries
+         WHERE tenant_id = ? AND received_at >= ? AND received_at < ?
+         ORDER BY received_at DESC, created_at DESC'
+    );
+    $incomeQuery->execute([$tenantId, $rangeStart, $rangeEnd]);
+    $otherIncome = $incomeQuery->fetchAll();
+    foreach ($otherIncome as &$income) {
+        $income['received_at'] = pc_iso((string)$income['received_at']);
+    }
+    unset($income);
+
+    $doctorQuery = $db->prepare(
+        'SELECT a.doctor_user_id, COALESCE(p.full_name, \'Unassigned\') AS doctor_name,
+                a.specialty, COUNT(*) AS appointment_count,
+                SUM(a.status = \'completed\') AS completed_count,
+                SUM(a.status = \'cancelled\') AS cancelled_count
+         FROM appointments a
+         LEFT JOIN tenant_memberships m
+           ON m.tenant_id = a.tenant_id AND m.user_id = a.doctor_user_id
+         LEFT JOIN profiles p ON p.user_id = m.user_id
+         WHERE a.tenant_id = ? AND a.appointment_at >= ? AND a.appointment_at < ?
+         GROUP BY a.doctor_user_id, p.full_name, a.specialty
+         ORDER BY appointment_count DESC, doctor_name'
+    );
+    $doctorQuery->execute([$tenantId, $rangeStart, $rangeEnd]);
+    $byDoctor = $doctorQuery->fetchAll();
+    $serviceQuery = $db->prepare(
+        'SELECT a.service_type, a.specialty, COUNT(*) AS appointment_count,
+                SUM(a.status = \'completed\') AS completed_count,
+                SUM(a.status = \'cancelled\') AS cancelled_count
+         FROM appointments a
+         WHERE a.tenant_id = ? AND a.appointment_at >= ? AND a.appointment_at < ?
+         GROUP BY a.service_type, a.specialty
+         ORDER BY appointment_count DESC, a.service_type'
+    );
+    $serviceQuery->execute([$tenantId, $rangeStart, $rangeEnd]);
+    $byService = $serviceQuery->fetchAll();
+
+    pc_mt_audit(
+        $db,
+        $user,
+        $tenant,
+        'report.viewed',
+        'clinic_report',
+        null,
+        ['start_date', 'end_date'],
+        $config,
+    );
+    pc_json([
+        'entries' => $entries,
+        'expenses' => $expenses,
+        'other_income' => $otherIncome,
+        'appointment_reports' => [
+            'by_doctor' => $byDoctor,
+            'by_service' => $byService,
+        ],
+    ]);
 }
 
 function pc_mt_module_list(PDO $db, array $tenant, string $module, array $filters = []): array
@@ -1103,29 +1367,39 @@ function pc_mt_module_list(PDO $db, array $tenant, string $module, array $filter
     $dateRangeParams = [];
     $fromDate = trim((string)($filters['from'] ?? ''));
     $toDate = trim((string)($filters['to'] ?? ''));
-    if (($fromDate === '') !== ($toDate === '')) {
-        throw new ApiError('Choose both a start and end date.');
-    }
+    $timezone = new DateTimeZone('Asia/Kolkata');
+    $from = null;
+    $to = null;
     if ($fromDate !== '') {
-        $timezone = new DateTimeZone('Asia/Kolkata');
         $from = DateTimeImmutable::createFromFormat('!Y-m-d', $fromDate, $timezone);
-        $to = DateTimeImmutable::createFromFormat('!Y-m-d', $toDate, $timezone);
         $fromErrors = DateTimeImmutable::getLastErrors();
-        $toErrors = DateTimeImmutable::getLastErrors();
         if (
             $from === false || $from->format('Y-m-d') !== $fromDate
-            || $to === false || $to->format('Y-m-d') !== $toDate
             || ($fromErrors !== false && ($fromErrors['warning_count'] > 0 || $fromErrors['error_count'] > 0))
-            || ($toErrors !== false && ($toErrors['warning_count'] > 0 || $toErrors['error_count'] > 0))
-            || $fromDate > $toDate
         ) {
             throw new ApiError('Choose a valid date range.');
         }
-        $dateRangeSql = " AND {$dateColumn} >= ? AND {$dateColumn} < ?";
-        $dateRangeParams = [
-            $from->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s'),
-            $to->modify('+1 day')->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s'),
-        ];
+    }
+    if ($toDate !== '') {
+        $to = DateTimeImmutable::createFromFormat('!Y-m-d', $toDate, $timezone);
+        $toErrors = DateTimeImmutable::getLastErrors();
+        if (
+            $to === false || $to->format('Y-m-d') !== $toDate
+            || ($toErrors !== false && ($toErrors['warning_count'] > 0 || $toErrors['error_count'] > 0))
+        ) {
+            throw new ApiError('Choose a valid date range.');
+        }
+    }
+    if ($from !== null && $to !== null && $fromDate > $toDate) {
+        throw new ApiError('Choose a valid date range.');
+    }
+    if ($from !== null) {
+        $dateRangeSql .= " AND {$dateColumn} >= ?";
+        $dateRangeParams[] = $from->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s');
+    }
+    if ($to !== null) {
+        $dateRangeSql .= " AND {$dateColumn} < ?";
+        $dateRangeParams[] = $to->modify('+1 day')->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s');
     }
     $clinicAliases = [
         'patients' => 'p',
@@ -1175,6 +1449,10 @@ function pc_mt_module_list(PDO $db, array $tenant, string $module, array $filter
             $query->execute($params);
             return ['patients' => $query->fetchAll()];
         case 'appointments':
+            $upcomingSql = ($filters['upcoming'] ?? '') === '1'
+                ? ' AND a.appointment_at >= UTC_TIMESTAMP()'
+                : '';
+            $direction = ($filters['ascending'] ?? '') === '1' ? 'ASC' : 'DESC';
             $query = $db->prepare(
                 'SELECT a.id, a.patient_id, a.clinic_id, a.appointment_at, a.service_type, a.status,
                        a.specialty, a.doctor_user_id, d.full_name AS doctor_name,
@@ -1185,11 +1463,16 @@ function pc_mt_module_list(PDO $db, array $tenant, string $module, array $filter
                  LEFT JOIN tenant_memberships m
                   ON m.tenant_id = a.tenant_id AND m.user_id = a.doctor_user_id
                  LEFT JOIN profiles d ON d.user_id = m.user_id
-                 WHERE a.tenant_id = ?' . $baseFilterSql . '
-                 ORDER BY a.appointment_at DESC LIMIT 500'
+                 WHERE a.tenant_id = ?' . $baseFilterSql . $upcomingSql . "
+                 ORDER BY a.appointment_at {$direction} LIMIT 500"
             );
             $query->execute([$tenantId, ...$baseFilterParams]);
-            return ['appointments' => $query->fetchAll()];
+            $appointments = $query->fetchAll();
+            foreach ($appointments as &$appointment) {
+                $appointment['appointment_at'] = pc_iso((string)$appointment['appointment_at']);
+            }
+            unset($appointment);
+            return ['appointments' => $appointments];
         case 'visits':
             $query = $db->prepare(
                 'SELECT r.id, r.patient_id, r.clinic_id, r.visited_at, r.chief_complaint,
@@ -1427,7 +1710,35 @@ function pc_mt_update_module(
     $table = pc_mt_module_map()[$module]['table'];
     pc_mt_audited_mutation(
         $db, $user, $tenant, $config, "{$resource}.updated", $resource, $id, array_keys($fields),
-        static function () use ($db, $table, $set, $params, $id): void {
+        static function () use ($db, $table, $set, $params, $id, $module, $values, $tenant): void {
+            if ($module === 'appointments') {
+                $appointmentLock = $db->prepare(
+                    'SELECT clinic_id, appointment_at, status FROM appointments
+                     WHERE id = ? AND tenant_id = ? FOR UPDATE'
+                );
+                $appointmentLock->execute([$id, $tenant['id']]);
+                $lockedAppointment = $appointmentLock->fetch();
+                if (!$lockedAppointment) {
+                    throw new ApiError('The selected appointment was not found in this clinic.', 404);
+                }
+                $targetStatus = (string)($values['status'] ?? $lockedAppointment['status']);
+                $needsSlotValidation = array_key_exists('appointment_at', $values)
+                    || ($targetStatus === 'confirmed' && $lockedAppointment['status'] === 'cancelled');
+                if ($needsSlotValidation && $targetStatus !== 'cancelled') {
+                    $appointmentAt = (string)($values['appointment_at'] ?? $lockedAppointment['appointment_at']);
+                    $appointmentUtc = new DateTimeImmutable($appointmentAt, new DateTimeZone('UTC'));
+                    if ($appointmentUtc <= new DateTimeImmutable('now', new DateTimeZone('UTC'))) {
+                        throw new ApiError('Appointments must be scheduled for a future time.');
+                    }
+                    pc_mt_validate_appointment_slot(
+                        $db,
+                        (string)$tenant['id'],
+                        (string)$lockedAppointment['clinic_id'],
+                        $appointmentAt,
+                        $id,
+                    );
+                }
+            }
             $update = $db->prepare("UPDATE {$table} SET {$set} WHERE id = ? AND tenant_id = ?");
             $update->execute($params);
             if ($update->rowCount() === 0) {
@@ -1768,10 +2079,14 @@ function pc_mt_module_route(PDO $db, array $config, string $action, string $meth
         $sharedPermissions = [
             'clinics.view' => $effectivePermissions['clinics.view'],
             'audit.view' => $effectivePermissions['audit.view'],
+            'reports.view' => $effectivePermissions['reports.view'],
         ];
         foreach ($modules as $module => $configModule) {
             foreach (['view', 'create', 'update', 'delete'] as $verb) {
                 $permissions[$module][$verb] = $effectivePermissions[$configModule['permission'] . '.' . $verb];
+            }
+            if ($module === 'prescriptions') {
+                $permissions[$module]['master_manage'] = $effectivePermissions['prescriptions.master.manage'];
             }
             if (!$permissions[$module]['view']) {
                 $counts[$module] = null;

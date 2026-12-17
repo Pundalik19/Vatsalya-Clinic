@@ -89,6 +89,25 @@ $db->prepare(
     '16:00:00',
     '18:00:00',
 ]);
+$siteProfile = [
+    'brand_name' => 'Fixture Clinic',
+    'brand_caption' => 'INTEGRATION TEST',
+    'clinic_name' => 'Fixture Clinic',
+    'headline' => 'A fixture site for integration tests.',
+    'description' => 'Public path routing fixture.',
+    'specialties' => [['value' => 'pediatrician', 'label' => 'Paediatrics']],
+    'services' => [['value' => 'OPD', 'label' => 'Consultation']],
+    'internal_secret' => 'must-not-leak',
+];
+$db->prepare(
+    'INSERT INTO tenant_public_sites (tenant_id, path_slug, template_key, public_profile, is_published)
+     VALUES (?, ?, ?, ?, 1)'
+)->execute([
+    $tenantId,
+    'fixtureclinic',
+    'clinic',
+    json_encode($siteProfile, JSON_THROW_ON_ERROR),
+]);
 
 $configPath = __DIR__ . '/../api/config.php';
 if (is_file($configPath)) {
@@ -1157,6 +1176,43 @@ try {
     ) {
         throw new RuntimeException('The clinic domain returned missing or cross-tenant public clinic data.');
     }
+    $pathContext = $assertStatus(
+        $request(
+            'tenant-context',
+            'GET',
+            '',
+            $tenantId,
+            ['site_slug' => 'fixtureclinic'],
+            null,
+            'https://preview.integration-test.invalid',
+        ),
+        200,
+        'A public path resolves its published tenant site on an unverified preview host',
+    );
+    if (
+        ($pathContext['tenant']['id'] ?? null) !== $tenantId
+        || ($pathContext['site']['path_slug'] ?? null) !== 'fixtureclinic'
+        || ($pathContext['site']['profile']['brand_name'] ?? null) !== 'Fixture Clinic'
+        || isset($pathContext['site']['profile']['internal_secret'])
+    ) {
+        throw new RuntimeException('The public path did not return its tenant and public profile.');
+    }
+    $missingPathContext = $assertStatus(
+        $request(
+            'tenant-context',
+            'GET',
+            '',
+            $tenantId,
+            ['site_slug' => 'not-published'],
+            null,
+            'https://tenant.integration-test.invalid',
+        ),
+        200,
+        'An unknown public path does not fall back to the verified hostname tenant',
+    );
+    if (($missingPathContext['tenant'] ?? null) !== null || ($missingPathContext['clinics'] ?? []) !== []) {
+        throw new RuntimeException('An unknown site path unexpectedly exposed a tenant or clinic.');
+    }
     $tenantSlugQuery = $db->prepare('SELECT slug FROM tenants WHERE id = ?');
     $tenantSlugQuery->execute([$tenantId]);
     $tenantSlug = (string)$tenantSlugQuery->fetchColumn();
@@ -1203,6 +1259,20 @@ try {
         204,
         'An unverified preview host can preflight the public booking endpoint by tenant slug',
     );
+    $assertStatus(
+        $request(
+            'public-appointment-booking',
+            'OPTIONS',
+            '',
+            $tenantId,
+            ['site_slug' => 'fixtureclinic'],
+            null,
+            'https://preview.integration-test.invalid',
+            'POST',
+        ),
+        204,
+        'An unverified preview host can preflight public booking by published path',
+    );
     $availableSlots = $assertStatus(
         $request(
             'public-appointment-slots',
@@ -1212,7 +1282,7 @@ try {
             [
                 'clinic' => 'fixture-clinic',
                 'date' => $testAppointmentStart->format('Y-m-d'),
-                'tenant_slug' => $tenantSlug,
+                'site_slug' => 'fixtureclinic',
             ],
             null,
             'https://preview.integration-test.invalid',
@@ -1245,7 +1315,7 @@ try {
         'email' => 'booking@example.invalid',
         'relationship' => 'self',
         'consent' => true,
-        'tenant_slug' => $tenantSlug,
+        'site_slug' => 'fixtureclinic',
     ];
     $publicBooking = $assertStatus(
         $request(
@@ -1253,7 +1323,7 @@ try {
             'POST',
             '',
             $tenantId,
-            ['tenant_slug' => $tenantSlug],
+            ['site_slug' => 'fixtureclinic'],
             $bookingBody,
             'https://preview.integration-test.invalid',
         ),

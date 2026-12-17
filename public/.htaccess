@@ -21,5 +21,8 @@ Options -Indexes
   RewriteCond %{REQUEST_FILENAME}.html -f
   RewriteRule ^(.+)$ $1.html [L]
 
-  RewriteRule ^ +not-found.html [L]
+  RewriteCond %{REQUEST_URI} !^/(api|assets|_expo|fonts|images|uploads)(/|$)
+  RewriteRule ^[a-z0-9][a-z0-9-]*(/.*)?$ index.html [L]
+
+  RewriteRule ^ index.html [L]
 </IfModule>

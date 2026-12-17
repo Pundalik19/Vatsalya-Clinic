@@ -3385,9 +3385,13 @@ try {
                 ?? 'GET'
             ));
             $tenantSlug = trim((string)($_GET['tenant_slug'] ?? ''));
+            $siteSlug = trim((string)($_GET['site_slug'] ?? ''));
+            $publicTenant = $siteSlug !== ''
+                ? pc_mt_public_site_by_path($db, $siteSlug)
+                : pc_mt_public_tenant_by_slug($db, $tenantSlug);
             if (
                 in_array($method, $publicActionMethods[$action] ?? [], true)
-                && pc_mt_public_tenant_by_slug($db, $tenantSlug) !== null
+                && $publicTenant !== null
             ) {
                 $originAllowed = true;
             }

@@ -1,0 +1,115 @@
+{
+  "provisioned_by_user_id": "REPLACE_WITH_ADMIN_PROFILE_USER_UUID",
+  "owner_user_id": "REPLACE_WITH_DR_TANVI_PROFILE_USER_UUID",
+  "tenant": {
+    "slug": "dr-tanvis-eye-care",
+    "name": "Dr. Tanvi's Eye Care"
+  },
+  "site": {
+    "path_slug": "drtanvi",
+    "template_key": "ophthalmology",
+    "profile": {
+      "brand_name": "Dr. Tanvi's",
+      "brand_caption": "EYE CARE",
+      "clinic_name": "Dr. Tanvi's Eye Care",
+      "hero_eyebrow": "OPHTHALMOLOGY · PANAJI & GOA VELHA",
+      "headline": "See clearly. Feel cared for.",
+      "description": "A considered, personal approach to eye care with Dr. Tanvi Poy Raiturkar.",
+      "doctor_name": "Dr. Tanvi Poy Raiturkar",
+      "doctor_role": "Ophthalmologist / Eye Surgeon",
+      "credentials": [
+        "M.B.B.S., MS Ophthalmology",
+        "DNB, FICO (UK), MRCS (Ed)",
+        "Fellow of Medical Retina & Phacoemulsification"
+      ],
+      "registration": "GMC Reg. No. 3232",
+      "experience": "12 years of experience",
+      "phone": "+91 75887 66467",
+      "email": "drtanviseyecare@gmail.com",
+      "specialties": [
+        {
+          "value": "ophthalmologist",
+          "label": "Ophthalmology",
+          "description": "Eye examination, consultation and follow-up"
+        }
+      ],
+      "services": [
+        {
+          "value": "OPD",
+          "label": "Eye consultation"
+        },
+        {
+          "value": "MINOR_S1",
+          "label": "Procedure consultation"
+        },
+        {
+          "value": "MAJOR_S2",
+          "label": "Surgical consultation"
+        }
+      ],
+      "service_highlights": [
+        "Microphaco cataract surgery",
+        "Laser phaco procedures",
+        "Slit-lamp examination",
+        "Ocular allergy care",
+        "Myopia control",
+        "Vitreoretinal and uvea care",
+        "Cornea and ocular-surface care",
+        "Refractive and cataract procedures",
+        "General eye check-up"
+      ]
+    }
+  },
+  "clinics": [
+    {
+      "slug": "dr-tanvi-panaji",
+      "name": "Dr. Tanvi's Eye Care",
+      "address": "Shop No. 6, Gomes Building, opposite Delmon Hotel, Panaji, Goa",
+      "phone": "+91 75887 66467",
+      "map_url": "https://maps.google.com/?q=Gomes+Building+opposite+Delmon+Hotel+Panaji+Goa",
+      "slot_duration_minutes": 30,
+      "appointments_per_slot": 2,
+      "schedules": [
+        { "day_of_week": 1, "session_number": 1, "opens_at": "15:00", "closes_at": "18:30", "is_active": true },
+        { "day_of_week": 1, "session_number": 2, "opens_at": "00:00", "closes_at": "00:00", "is_active": false },
+        { "day_of_week": 2, "session_number": 1, "opens_at": "10:00", "closes_at": "13:00", "is_active": true },
+        { "day_of_week": 2, "session_number": 2, "opens_at": "15:00", "closes_at": "18:30", "is_active": true },
+        { "day_of_week": 3, "session_number": 1, "opens_at": "15:00", "closes_at": "18:30", "is_active": true },
+        { "day_of_week": 3, "session_number": 2, "opens_at": "00:00", "closes_at": "00:00", "is_active": false },
+        { "day_of_week": 4, "session_number": 1, "opens_at": "10:00", "closes_at": "13:00", "is_active": true },
+        { "day_of_week": 4, "session_number": 2, "opens_at": "15:00", "closes_at": "18:30", "is_active": true },
+        { "day_of_week": 5, "session_number": 1, "opens_at": "15:00", "closes_at": "18:30", "is_active": true },
+        { "day_of_week": 5, "session_number": 2, "opens_at": "00:00", "closes_at": "00:00", "is_active": false },
+        { "day_of_week": 6, "session_number": 1, "opens_at": "10:00", "closes_at": "13:00", "is_active": true },
+        { "day_of_week": 6, "session_number": 2, "opens_at": "15:00", "closes_at": "18:30", "is_active": true },
+        { "day_of_week": 7, "session_number": 1, "opens_at": "00:00", "closes_at": "00:00", "is_active": false },
+        { "day_of_week": 7, "session_number": 2, "opens_at": "00:00", "closes_at": "00:00", "is_active": false }
+      ]
+    },
+    {
+      "slug": "healthway-hospital",
+      "name": "Healthway Hospital",
+      "address": "Plot No. 132/1 (Part), Ella Village, Kadamba Plateau, Goa Velha, Goa 403402",
+      "phone": "+91 96372 26467",
+      "map_url": "https://maps.google.com/?q=Healthway+Hospitals+Kadamba+Plateau+Goa+Velha",
+      "slot_duration_minutes": 30,
+      "appointments_per_slot": 2,
+      "schedules": [
+        { "day_of_week": 1, "session_number": 1, "opens_at": "10:00", "closes_at": "13:00", "is_active": true },
+        { "day_of_week": 1, "session_number": 2, "opens_at": "00:00", "closes_at": "00:00", "is_active": false },
+        { "day_of_week": 2, "session_number": 1, "opens_at": "00:00", "closes_at": "00:00", "is_active": false },
+        { "day_of_week": 2, "session_number": 2, "opens_at": "00:00", "closes_at": "00:00", "is_active": false },
+        { "day_of_week": 3, "session_number": 1, "opens_at": "10:00", "closes_at": "13:00", "is_active": true },
+        { "day_of_week": 3, "session_number": 2, "opens_at": "00:00", "closes_at": "00:00", "is_active": false },
+        { "day_of_week": 4, "session_number": 1, "opens_at": "00:00", "closes_at": "00:00", "is_active": false },
+        { "day_of_week": 4, "session_number": 2, "opens_at": "00:00", "closes_at": "00:00", "is_active": false },
+        { "day_of_week": 5, "session_number": 1, "opens_at": "10:00", "closes_at": "13:00", "is_active": true },
+        { "day_of_week": 5, "session_number": 2, "opens_at": "00:00", "closes_at": "00:00", "is_active": false },
+        { "day_of_week": 6, "session_number": 1, "opens_at": "00:00", "closes_at": "00:00", "is_active": false },
+        { "day_of_week": 6, "session_number": 2, "opens_at": "00:00", "closes_at": "00:00", "is_active": false },
+        { "day_of_week": 7, "session_number": 1, "opens_at": "00:00", "closes_at": "00:00", "is_active": false },
+        { "day_of_week": 7, "session_number": 2, "opens_at": "00:00", "closes_at": "00:00", "is_active": false }
+      ]
+    }
+  ]
+}

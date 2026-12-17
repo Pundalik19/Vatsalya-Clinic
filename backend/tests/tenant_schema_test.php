@@ -234,4 +234,37 @@ if ($prescriptionTables !== 4 || $prescriptionIds !== 4 || $prescriptionDirectio
     throw new RuntimeException('Prescription masters, clinical directions, numeric IDs, and tenant-scoped foreign keys must be present.');
 }
 
+$publicSiteColumns = (int)$db->query(
+    "SELECT COUNT(*) FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME = 'tenant_public_sites'
+       AND COLUMN_NAME IN ('tenant_id', 'path_slug', 'template_key', 'public_profile', 'is_published')"
+)->fetchColumn();
+$publicPathUnique = (int)$db->query(
+    "SELECT COUNT(*) FROM information_schema.STATISTICS
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME = 'tenant_public_sites'
+       AND COLUMN_NAME = 'path_slug'
+       AND NON_UNIQUE = 0"
+)->fetchColumn();
+$vatsalyaSite = $db->query(
+    "SELECT s.path_slug, s.is_published, s.public_profile
+     FROM tenant_public_sites s
+     JOIN tenants t ON t.id = s.tenant_id
+     WHERE t.slug = 'vatsalya'"
+)->fetch();
+$siteProfile = $vatsalyaSite ? json_decode((string)$vatsalyaSite['public_profile'], true) : null;
+if (
+    $publicSiteColumns !== 5
+    || $publicPathUnique < 1
+    || !$vatsalyaSite
+    || $vatsalyaSite['path_slug'] !== 'vatsalya'
+    || !(bool)$vatsalyaSite['is_published']
+    || !is_array($siteProfile)
+    || ($siteProfile['brand_name'] ?? null) !== 'Vatsalya'
+    || !is_array($siteProfile['services'] ?? null)
+) {
+    throw new RuntimeException('Published, uniquely routed public-site profiles are missing or incomplete.');
+}
+
 echo "Tenant schema constraints passed.\n";

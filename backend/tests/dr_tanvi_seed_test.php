@@ -89,4 +89,23 @@ if ((int)$ownerCount->fetchColumn() !== 0) {
     throw new RuntimeException('A Dr Tanvi owner must be provisioned privately, not seeded for public access.');
 }
 
+$siteQuery = $db->prepare(
+    'SELECT path_slug, template_key, public_profile, is_published
+     FROM tenant_public_sites
+     WHERE tenant_id = ?'
+);
+$siteQuery->execute([$tenant['id']]);
+$site = $siteQuery->fetch();
+$siteProfile = $site ? json_decode((string)$site['public_profile'], true) : null;
+if (
+    !$site
+    || $site['path_slug'] !== 'drtanvi'
+    || $site['template_key'] !== 'ophthalmology'
+    || !(bool)$site['is_published']
+    || !is_array($siteProfile)
+    || ($siteProfile['doctor_name'] ?? null) !== 'Dr. Tanvi Poy Raiturkar'
+) {
+    throw new RuntimeException('The Dr Tanvi seed must publish its own path-based ophthalmology website.');
+}
+
 fwrite(STDOUT, "Dr Tanvi dedicated database seed passed.\n");

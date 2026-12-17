@@ -89,6 +89,7 @@ function clinicWeeklyHours(clinic: PublicClinic) {
 
 const defaultContext: PublicTenantContext = {
   tenant: { id: 'local-preview', slug: clinicBrand.tenantSlug, name: clinicBrand.tenantName },
+  site: null,
   clinics: clinicBrand.locations.map((location) => ({
     id: location.id,
     slug: location.slug,

@@ -14,20 +14,119 @@ function pc_mt_public_tenant_by_slug(PDO $db, string $tenantSlug): ?array
     return $tenant ?: null;
 }
 
-function pc_mt_public_tenant(PDO $db, string $tenantSlug = ''): array
+function pc_mt_public_profile(array $profile): array
 {
-    $tenant = pc_mt_resolve_domain($db) ?? pc_mt_public_tenant_by_slug($db, $tenantSlug);
+    $clean = [];
+    foreach ([
+        'brand_name', 'brand_caption', 'clinic_name', 'hero_eyebrow', 'headline', 'description',
+        'doctor_name', 'doctor_role', 'registration', 'experience', 'phone', 'email',
+    ] as $field) {
+        if (is_string($profile[$field] ?? null)) {
+            $clean[$field] = $profile[$field];
+        }
+    }
+    foreach (['specialties', 'services'] as $field) {
+        $clean[$field] = [];
+        foreach (is_array($profile[$field] ?? null) ? $profile[$field] : [] as $choice) {
+            if (!is_array($choice) || !is_string($choice['value'] ?? null) || !is_string($choice['label'] ?? null)) {
+                continue;
+            }
+            $publicChoice = ['value' => $choice['value'], 'label' => $choice['label']];
+            if (is_string($choice['description'] ?? null)) {
+                $publicChoice['description'] = $choice['description'];
+            }
+            $clean[$field][] = $publicChoice;
+        }
+    }
+    foreach (['credentials', 'service_highlights'] as $field) {
+        if (is_array($profile[$field] ?? null)) {
+            $clean[$field] = array_values(array_filter($profile[$field], 'is_string'));
+        }
+    }
+    return $clean;
+}
+
+function pc_mt_public_site_by_path(PDO $db, string $pathSlug): ?array
+{
+    if (preg_match('/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/', $pathSlug) !== 1) {
+        return null;
+    }
+    $query = $db->prepare(
+        'SELECT t.id, t.slug, t.name, s.path_slug, s.template_key, s.public_profile
+         FROM tenant_public_sites s
+         JOIN tenants t ON t.id = s.tenant_id
+         WHERE s.path_slug = ? AND s.is_published = 1 AND t.is_active = 1
+         LIMIT 1'
+    );
+    $query->execute([$pathSlug]);
+    $site = $query->fetch();
+    if (!$site) {
+        return null;
+    }
+    $profile = json_decode((string)$site['public_profile'], true, 512, JSON_THROW_ON_ERROR);
+    if (!is_array($profile)) {
+        throw new RuntimeException('The published clinic profile is invalid.');
+    }
+    $site['profile'] = pc_mt_public_profile($profile);
+    unset($site['public_profile']);
+    return $site;
+}
+
+function pc_mt_public_site_for_tenant(PDO $db, array $tenant): ?array
+{
+    $query = $db->prepare(
+        'SELECT path_slug, template_key, public_profile
+         FROM tenant_public_sites
+         WHERE tenant_id = ? AND is_published = 1
+         LIMIT 1'
+    );
+    $query->execute([$tenant['id']]);
+    $site = $query->fetch();
+    if (!$site) {
+        return null;
+    }
+    $profile = json_decode((string)$site['public_profile'], true, 512, JSON_THROW_ON_ERROR);
+    if (!is_array($profile)) {
+        throw new RuntimeException('The published clinic profile is invalid.');
+    }
+    $site['profile'] = pc_mt_public_profile($profile);
+    unset($site['public_profile']);
+    return $site;
+}
+
+function pc_mt_public_tenant(PDO $db, string $tenantSlug = '', string $siteSlug = ''): array
+{
+    $site = null;
+    if ($siteSlug !== '') {
+        $site = pc_mt_public_site_by_path($db, $siteSlug);
+        $tenant = $site;
+    } else {
+        $tenant = pc_mt_resolve_domain($db) ?? pc_mt_public_tenant_by_slug($db, $tenantSlug);
+        if ($tenant) {
+            $site = pc_mt_public_site_for_tenant($db, $tenant);
+        }
+    }
     if (!$tenant) {
         throw new ApiError('This clinic website is not available on this domain.', 404);
     }
+    $tenant['public_site'] = $site;
     return $tenant;
 }
 
-function pc_mt_public_context(PDO $db, array $config, string $tenantSlug = ''): never
+function pc_mt_public_context(
+    PDO $db,
+    array $config,
+    string $tenantSlug = '',
+    string $siteSlug = '',
+): never
 {
-    $tenant = pc_mt_resolve_domain($db) ?? pc_mt_public_tenant_by_slug($db, $tenantSlug);
-    if (!$tenant) {
-        pc_json(['tenant' => null, 'clinics' => []]);
+    try {
+        $tenant = pc_mt_public_tenant($db, $tenantSlug, $siteSlug);
+    } catch (ApiError $error) {
+        if ($error->status === 404) {
+            pc_json(['tenant' => null, 'site' => null, 'clinics' => []]);
+        }
+        throw $error;
     }
     pc_mt_public_rate_limit($db, $tenant, $config, 'context', 120, 900);
 
@@ -74,6 +173,11 @@ function pc_mt_public_context(PDO $db, array $config, string $tenantSlug = ''): 
             'slug' => $tenant['slug'],
             'name' => $tenant['name'],
         ],
+        'site' => $tenant['public_site'] ? [
+            'path_slug' => $tenant['public_site']['path_slug'],
+            'template_key' => $tenant['public_site']['template_key'],
+            'profile' => $tenant['public_site']['profile'],
+        ] : null,
         'clinics' => array_values($clinics),
     ]);
 }
@@ -261,11 +365,18 @@ function pc_mt_create_public_booking(
         throw new ApiError('Choose a valid clinic location.');
     }
     $serviceType = (string)($body['service_type'] ?? '');
-    if (!in_array($serviceType, ['OPD', 'ENDOSCOPY', 'MINOR_S1', 'MAJOR_S2'], true)) {
+    $publicProfile = $tenant['public_site']['profile'] ?? null;
+    $allowedServices = is_array($publicProfile['services'] ?? null)
+        ? array_column($publicProfile['services'], 'value')
+        : ['OPD', 'ENDOSCOPY', 'MINOR_S1', 'MAJOR_S2'];
+    if (!in_array($serviceType, $allowedServices, true)) {
         throw new ApiError('Select one of the available appointment services.');
     }
     $specialty = trim((string)($body['specialty'] ?? ''));
-    if (!in_array($specialty, ['gynecologist', 'pediatrician', 'ophthalmologist'], true)) {
+    $allowedSpecialties = is_array($publicProfile['specialties'] ?? null)
+        ? array_column($publicProfile['specialties'], 'value')
+        : ['gynecologist', 'pediatrician', 'ophthalmologist'];
+    if (!in_array($specialty, $allowedSpecialties, true)) {
         throw new ApiError('Select one of the available clinic specialties.');
     }
     $consent = filter_var($body['consent'] ?? null, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
@@ -429,10 +540,19 @@ function pc_mt_create_public_booking(
 function pc_mt_public_route(PDO $db, array $config, string $action, string $method): bool
 {
     if ($action === 'tenant-context' && $method === 'GET') {
-        pc_mt_public_context($db, $config, trim((string)($_GET['tenant_slug'] ?? '')));
+        pc_mt_public_context(
+            $db,
+            $config,
+            trim((string)($_GET['tenant_slug'] ?? '')),
+            trim((string)($_GET['site_slug'] ?? '')),
+        );
     }
     if ($action === 'public-appointment-slots' && $method === 'GET') {
-        $tenant = pc_mt_public_tenant($db, trim((string)($_GET['tenant_slug'] ?? '')));
+        $tenant = pc_mt_public_tenant(
+            $db,
+            trim((string)($_GET['tenant_slug'] ?? '')),
+            trim((string)($_GET['site_slug'] ?? '')),
+        );
         pc_mt_public_rate_limit($db, $tenant, $config, 'slots', 60, 900);
         pc_mt_public_slots(
             $db,
@@ -444,7 +564,8 @@ function pc_mt_public_route(PDO $db, array $config, string $action, string $meth
     if ($action === 'public-appointment-booking' && $method === 'POST') {
         $body = pc_body();
         $tenantSlug = trim((string)($body['tenant_slug'] ?? $_GET['tenant_slug'] ?? ''));
-        $tenant = pc_mt_public_tenant($db, $tenantSlug);
+        $siteSlug = trim((string)($body['site_slug'] ?? $_GET['site_slug'] ?? ''));
+        $tenant = pc_mt_public_tenant($db, $tenantSlug, $siteSlug);
         pc_mt_public_rate_limit($db, $tenant, $config, 'booking', 5, 3600);
         pc_mt_create_public_booking($db, $tenant, $config, $body);
     }

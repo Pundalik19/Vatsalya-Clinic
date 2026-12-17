@@ -20,13 +20,43 @@ export type PublicClinic = {
   schedules: PublicClinicSchedule[];
 };
 
+export type PublicSiteChoice = {
+  value: string;
+  label: string;
+  description?: string;
+};
+
+export type PublicSiteProfile = {
+  brand_name: string;
+  brand_caption: string;
+  clinic_name: string;
+  hero_eyebrow?: string;
+  headline: string;
+  description: string;
+  doctor_name?: string;
+  doctor_role?: string;
+  credentials?: string[];
+  registration?: string;
+  experience?: string;
+  phone?: string;
+  email?: string;
+  specialties: PublicSiteChoice[];
+  services: PublicSiteChoice[];
+  service_highlights?: string[];
+};
+
 export type PublicTenantContext = {
   tenant: { id: string; slug: string; name: string } | null;
+  site: {
+    path_slug: string;
+    template_key: string;
+    profile: PublicSiteProfile;
+  } | null;
   clinics: PublicClinic[];
 };
 
-export function getPublicTenantContext(tenantSlug: string) {
-  return apiGet<PublicTenantContext>('tenant-context', { tenant_slug: tenantSlug });
+export function getPublicTenantContext(siteSlug: string) {
+  return apiGet<PublicTenantContext>('tenant-context', { site_slug: siteSlug });
 }
 
 export function getClinicDays(clinic: PublicClinic) {

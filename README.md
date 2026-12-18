@@ -56,6 +56,8 @@ For later clinics, copy the example and replace all public details and schedules
 Use Node.js 22.13 or newer.
 
 ```powershell
+Copy-Item .env.example .env
+# Set EXPO_PUBLIC_API_URL to the shared API URL before building.
 npm ci
 npm run lint
 npm run typecheck
@@ -71,6 +73,8 @@ npx expo start
 ```
 
 Android release builds still require the configured EAS project, signing credentials, and release profile. The public website uses one build; do not create a separate `dr-tanvi` website build for shared-database clinic routing.
+
+Environment templates (`.env.example` and `.env.dr-tanvi.example`) contain placeholders only. Keep real `.env` files and backend API configuration files out of GitHub; never put database passwords, API keys, or patient data in a frontend environment variable.
 
 ## Validation and production readiness
 

@@ -1,0 +1,1 @@
+__d(function(g,r,i,a,m,e,d){"use strict";Object.defineProperty(e,'__esModule',{value:!0}),Object.defineProperty(e,"default",{enumerable:!0,get:function(){return o}});var n=r(d[0]),t=r(d[1]),c=r(d[2]),u=r(d[3]);function o(){return'dr-tanvi'===c.clinicBrand.id?(0,u.jsx)(t.DrTanviPublicContact,{}):(0,u.jsx)(n.TenantPublicContact,{})}},3217,[3207,3215,776,13]);

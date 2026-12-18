@@ -10,9 +10,8 @@ coverage/
 !.env.example
 !.env.dr-tanvi.example
 .env vats
-backend/api/config.php
-backend/api/configvatsalya.php
-backend/api/configdrtanvi.php
+backend/api/config*.php
+!backend/api/config.example.php
 backend/private_uploads/*
 !backend/private_uploads/.htaccess
 dist-dr-tanvi/

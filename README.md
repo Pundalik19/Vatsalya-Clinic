@@ -16,6 +16,8 @@ The Apache `.htaccess` included in web exports sends non-file routes to the Expo
 
 Use one MySQL database and one dedicated MySQL user for the shared API. Do not put database credentials in the Expo build, a public-site profile, or a clinic JSON file.
 
+For a new API deployment, copy `backend/api/config.example.php` to `backend/api/config.php` on the server and replace every placeholder there. The example is safe to keep in GitHub; the real config, database password, and application key must remain server-only.
+
 ### Existing Vatsalya database
 
 1. Take a verified, restorable backup of the current database before changing its schema.
@@ -74,7 +76,9 @@ npx expo start
 
 Android release builds still require the configured EAS project, signing credentials, and release profile. The public website uses one build; do not create a separate `dr-tanvi` website build for shared-database clinic routing.
 
-Environment templates (`.env.example` and `.env.dr-tanvi.example`) contain placeholders only. Keep real `.env` files and backend API configuration files out of GitHub; never put database passwords, API keys, or patient data in a frontend environment variable.
+The checked-in frontend environment files contain only `EXPO_PUBLIC_` settings; those values are public in the exported app. Never put database passwords, API keys, or patient data in a frontend environment variable. Keep backend API configuration files with real credentials off GitHub; only the placeholder `backend/api/config.example.php` belongs in the repository.
+
+The checked-in `dist-dr-tanvi/` folder is an archived older export retained for reference. It predates path-based shared-clinic booking and displays a notice that online booking is being connected; do not deploy it. Build the current shared website from source using `npm run build:web`.
 
 ## Validation and production readiness
 
